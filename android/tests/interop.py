@@ -1,0 +1,67 @@
+"""Run from the Windows project root after compiling Peer.java. Synthetic desktop and input."""
+import asyncio
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root))
+from session import Node
+from relay import Relay
+from desktop import Controls
+from test_sessions import Pattern, until
+import transport
+
+async def check(mode, use_relay=False, wrong=False, discovery=False):
+    sent, events, samples = [], [], []
+    def notify(kind, data):
+        events.append(kind)
+        if kind == 'latency':
+            samples.append(data)
+        if kind == 'offer':
+            node.decide(data[0], mode)
+    node = Node('135790246',notify,Pattern,lambda:Controls(sent.append))
+    if use_relay:
+        server = await asyncio.start_server(Relay().handle,'127.0.0.1',0)
+        dest = '127.0.0.1:' + str(server.sockets[0].getsockname()[1])
+        node.configure(True,dest)
+    else:
+        dest = '127.0.0.1'
+        node.configure(True)
+    await until(lambda:'status' in events)
+    await asyncio.sleep(.15)
+    cp = os.pathsep.join(['build/mobile/test','build/mobile/*'])
+    process = await asyncio.create_subprocess_exec(
+        'java','-Dfile.encoding=UTF-8','-cp',cp,'cn.sunnydesk.mobile.Peer',
+        node.code,'2' if use_relay else ('0' if discovery else '1'),dest,
+        stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE)
+    pw = "WRONGWRONG" if wrong else node.password
+    out,_=await asyncio.wait_for(process.communicate((pw+'\n').encode()),16)
+    await until(lambda:not node.session)
+    node.configure(False)
+    if use_relay:
+        server.close()
+        await server.wait_closed()
+    print(mode,use_relay,wrong,discovery,ascii(out.decode()),events,len(sent))
+    assert process.returncode==0
+    assert (b'OK' in out)==(bool(mode) and not wrong)
+    assert ('offer' in events)==(not wrong)
+    if mode and not wrong:
+        assert samples and f'LATENCY={samples[0]}'.encode() in out
+    else:
+        assert not samples
+    if mode=='control' and not wrong:
+        assert len(sent)==5 and sent[0].data.mouse.dx==12345 and sent[0].data.mouse.dy==54321
+        assert sent[2].data.key.vk==67
+    else:
+        assert not sent
+    await asyncio.sleep(.12)
+
+async def main():
+    await check('control')
+    await check('view',True)
+    await check(None)
+    await check('control',wrong=True)
+    await check('view',discovery=True)
+
+asyncio.run(main())

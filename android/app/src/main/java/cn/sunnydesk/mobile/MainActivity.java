@@ -1,0 +1,595 @@
+package cn.sunnydesk.mobile;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.os.*;
+import android.text.*;
+import android.text.method.PasswordTransformationMethod;
+import android.view.*;
+import android.view.inputmethod.*;
+import android.widget.*;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Locale;
+import static cn.sunnydesk.mobile.DeskClient.*;
+
+public final class MainActivity extends Activity {
+    static final int BLUE=0xff2762e8, INK=0xff192c4a, MUTED=0xff637792, BG=0xfff2f6fd,
+            DARK=0xff142039, WHITE=Color.WHITE, MATCH=-1, WRAP=-2;
+    private SharedPreferences prefs;
+    private FrameLayout root;
+    private EditText code,secret,address;
+    private TextView status,connect,show,modeLabel,quality,hint;
+    private final TextView[] tabs=new TextView[3];
+    private HorizontalScrollView choices;
+    private LinearLayout devices;
+    private TextView refresh;
+    private LanDiscovery search;
+    private Map<String,InetSocketAddress> nearby=Collections.emptyMap();
+    private final Runnable repeatSearch=()->scan(false);
+    private boolean foreground;
+    private int route,level=1;
+    private DeskClient client;
+    private DesktopView desktop;
+    private View toolbar,footer;
+    private TextView exitFull,latency,fullLatency;
+    private int normalOrientation;
+    private final Runnable expireLatency=()->displayLatency(-1);
+    private boolean fullscreen;
+    private AlertDialog keys;
+    private boolean controlling;
+    private long lastBack;
+    private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
+    private LinearLayout line(boolean column) {
+        LinearLayout l=new LinearLayout(this);
+        l.setOrientation(column?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+        if (!column) l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+    private void pad(View v,int h,int y) { v.setPadding(dp(h),dp(y),dp(h),dp(y)); }
+    private void gap(LinearLayout l,int h) { l.addView(new Space(this),1,dp(h)); }
+    private void flex(LinearLayout l,View v) { l.addView(v,new LinearLayout.LayoutParams(0,WRAP,1)); }
+    private TextView text(String s,int size,int color,boolean bold) {
+        TextView v=new TextView(this);
+        v.setText(s);
+        v.setTextSize(size);
+        v.setTextColor(color);
+        v.setIncludeFontPadding(false);
+        v.setGravity(Gravity.CENTER_VERTICAL);
+        if (bold) v.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        return v;
+    }
+    private GradientDrawable box(int color,int radius,int border) {
+        GradientDrawable d=new GradientDrawable();
+        d.setCornerRadius(dp(radius));
+        d.setColor(color);
+        if (border!=0) d.setStroke(dp(1),border);
+        return d;
+    }
+    private TextView action(String label,int fg,int bg,int size,Runnable callback) {
+        TextView v=text(label,size,fg,true);
+        v.setGravity(Gravity.CENTER);
+        pad(v,12,10);
+        v.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x265989ec),
+                box(bg,11,0),null));
+        v.setFocusable(true);
+        v.setOnClickListener(x->callback.run());
+        return v;
+    }
+    private EditText input(String hint,int type,int max) {
+        EditText v=new EditText(this);
+        v.setHint(hint);
+        v.setHintTextColor(0xff91a3bb);
+        v.setTextColor(INK);
+        v.setTextSize(16);
+        v.setSingleLine();
+        v.setInputType(type);
+        v.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
+        v.setBackground(null);
+        v.setMinHeight(dp(50));
+        v.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        v.setSaveEnabled(false);
+        pad(v,13,0);
+        return v;
+    }
+    private LinearLayout field(EditText e) {
+        LinearLayout row=line(false);
+        row.setBackground(box(0xfff9fbff,11,0xffd7e2f3));
+        flex(row,e);
+        e.setOnFocusChangeListener((v,yes)->row.setBackground(box(yes?WHITE:0xfff9fbff,11,yes?BLUE:0xffd7e2f3)));
+        return row;
+    }
+    private void label(LinearLayout l,String name) {
+        gap(l,18);
+        l.addView(text(name,14,INK,true));
+        gap(l,8);
+    }
+
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs=getSharedPreferences("devices",MODE_PRIVATE);
+        route=prefs.getInt("route",AUTO);
+        level=prefs.getInt("level",1);
+        root=new FrameLayout(this);
+        root.setOnApplyWindowInsetsListener((v,i)->{
+            v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),
+                    i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());
+            return i;
+        });
+        setContentView(root);
+        home("");
+    }
+
+    private void bars(boolean dark) {
+        int color=dark?DARK:BG;
+        root.setBackgroundColor(color);
+        getWindow().setStatusBarColor(color);
+        getWindow().setNavigationBarColor(color);
+        getWindow().getDecorView().setSystemUiVisibility(dark?0:
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+    }
+
+    private void home(String message) {
+        bars(false);
+        root.removeAllViews();
+        ScrollView scroll=new ScrollView(this);
+        scroll.setFillViewport(true);
+        root.addView(scroll,new FrameLayout.LayoutParams(MATCH,MATCH));
+        LinearLayout body=line(true);
+        body.setFocusableInTouchMode(true);
+        pad(body,19,18);
+        scroll.addView(body,new ScrollView.LayoutParams(MATCH,WRAP));
+        LinearLayout brand=line(false);
+        ImageView logo=new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        brand.addView(logo,dp(35),dp(35));
+        TextView title=text("晴窗远程",20,INK,true);
+        pad(title,10,0);
+        brand.addView(title);
+        flex(brand,text("SunnyDesk",13,MUTED,false));
+        body.addView(brand);
+        gap(body,21);
+        LinearLayout intro=line(false);
+        intro.setBackground(box(0xffe2edff,18,0xffd8e7ff));
+        pad(intro,16,11);
+        LinearLayout heading=line(true);
+        heading.addView(text("连接电脑",23,INK,true));
+        gap(heading,7);
+        TextView help=text("打开电脑端晴窗远程\n开启「允许接收协助请求」",13,0xff516c93,false);
+        help.setLineSpacing(dp(3),1);
+        heading.addView(help);
+        flex(intro,heading);
+        intro.addView(new DevicesArt(this),dp(104),dp(82));
+        body.addView(intro);
+        gap(body,16);
+        LinearLayout card=line(true);
+        pad(card,17,19);
+        card.setBackground(box(WHITE,18,0xffe1e9f6));
+        body.addView(card);
+        LinearLayout routes=line(false);
+        routes.setBackground(box(0xffedf2fa,12,0));
+        pad(routes,4,4);
+        String[] names={"自动发现","指定 IP","自建中继"};
+        for (int i=0;i<3;i++) {
+            final int index=i;
+            tabs[i]=action(names[i],MUTED,WHITE,13,()->switchMode(index));
+            pad(tabs[i],1,0);
+            routes.addView(tabs[i],new LinearLayout.LayoutParams(0,dp(39),1));
+        }
+        card.addView(routes);
+        modeLabel=text("",12,MUTED,false);
+        LinearLayout searchBar=line(false);
+        flex(searchBar,modeLabel);
+        refresh=action("刷新",BLUE,0,13,()->scan(true));
+        searchBar.addView(refresh);
+        searchBar.setMinimumHeight(dp(38));
+        card.addView(searchBar);
+        choices=new HorizontalScrollView(this);
+        choices.setHorizontalScrollBarEnabled(false);
+        devices=line(false);
+        choices.addView(devices);
+        card.addView(choices);
+        address=input("",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI,260);
+        card.addView(field(address));
+        label(card,"电脑设备码");
+        code=input("请输入 9 位设备码",InputType.TYPE_CLASS_NUMBER,9);
+        code.setText(prefs.getString("code",""));
+        code.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+        card.addView(field(code));
+        label(card,"临时密码");
+        secret=input("请输入 10 位临时密码",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD,18);
+        secret.setTypeface(Typeface.DEFAULT);
+        secret.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        secret.setOnEditorActionListener((v,id,e)->{
+            if (id==EditorInfo.IME_ACTION_DONE && client==null) { begin(); return true; }
+            return false;
+        });
+        LinearLayout pass=field(secret);
+        show=action("显示",BLUE,0,13,()->{
+            boolean masked=secret.getTransformationMethod()!=null;
+            secret.setTransformationMethod(masked?null:PasswordTransformationMethod.getInstance());
+            secret.setSelection(secret.length());
+            show.setText(masked?"隐藏":"显示");
+        });
+        pass.addView(show);
+        card.addView(pass);
+        gap(card,22);
+        connect=action("连接电脑   →",WHITE,BLUE,16,()->{
+            if (client==null) begin(); else disconnect("连接已取消");
+        });
+        card.addView(connect,MATCH,dp(51));
+        status=text(message,13,MUTED,false);
+        status.setGravity(Gravity.CENTER);
+        status.setMinHeight(dp(42));
+        body.addView(status);
+        TextView notice=text("连接前需电脑端确认   ·   切到后台自动断开",12,MUTED,false);
+        notice.setGravity(Gravity.CENTER);
+        body.addView(notice);
+        switchMode(route);
+        body.requestFocus();
+    }
+
+    private void switchMode(int next) {
+        if (client!=null) return;
+        stopSearch();
+        nearby=Collections.emptyMap();
+        devices.removeAllViews();
+        choices.setVisibility(View.GONE);
+        refresh.setVisibility(next==AUTO?View.VISIBLE:View.GONE);
+        route=next;
+        for (int i=0;i<3;i++) {
+            tabs[i].setTextColor(i==next?BLUE:MUTED);
+            tabs[i].setBackground(box(i==next?WHITE:0,9,0));
+            tabs[i].setSelected(i==next);
+        }
+        ((View)address.getParent()).setVisibility(next==AUTO?View.GONE:View.VISIBLE);
+        modeLabel.setText(next==AUTO?"手机和电脑需连接同一局域网":
+                next==DIRECT?"输入电脑的 IPv4 地址，默认端口 47069":"与电脑端填写同一中继，默认端口 47071");
+        address.setHint(next==DIRECT?"例如 192.168.1.20":"中继域名或 IP:端口");
+        address.setText(prefs.getString("address"+next,""));
+        scan(true);
+    }
+
+    private void stopSearch() {
+        root.removeCallbacks(repeatSearch);
+        if (search!=null) search.close();
+        search=null;
+    }
+
+    private void scan(boolean manual) {
+        if (route!=AUTO || client!=null || !foreground) return;
+        stopSearch();
+        if (manual) modeLabel.setText("正在查找局域网电脑…");
+        LanDiscovery active=new LanDiscovery();
+        search=active;
+        new Thread(()->{
+            try {
+                Map<String,InetSocketAddress> found=active.search(WifiPath.find(this),null);
+                runOnUiThread(()->finishScan(active,found));
+            } catch (IOException | SecurityException e) {
+                runOnUiThread(()->finishScan(active,null));
+            }
+        },"SunnyDesk-discover").start();
+    }
+
+    private void finishScan(LanDiscovery active,Map<String,InetSocketAddress> found) {
+        if (search!=active) return;
+        search=null;
+        nearby=found==null?Collections.emptyMap():found;
+        devices.removeAllViews();
+        choices.setVisibility(nearby.isEmpty()?View.GONE:View.VISIBLE);
+        if (nearby.isEmpty()) {
+            modeLabel.setText(found==null?"请检查 Wi-Fi 和本地网络权限":
+                    "未发现电脑，请检查同一 Wi-Fi 和电脑端版本");
+        } else {
+            modeLabel.setText("发现 "+nearby.size()+" 台电脑，点选设备");
+            if (nearby.size()==1 && code.length()==0 && !code.hasFocus())
+                code.setText(nearby.keySet().iterator().next());
+            for (String id:nearby.keySet()) {
+                String ip=nearby.get(id).getAddress().getHostAddress();
+                TextView item=action(id.substring(0,3)+" "+id.substring(3,6)+" "+id.substring(6)+"\n"+ip,
+                        BLUE,0xffeaf2ff,14,()->{
+                            if (client!=null) return;
+                            code.setText(id);
+                            secret.requestFocus();
+                            getSystemService(InputMethodManager.class).showSoftInput(secret,InputMethodManager.SHOW_IMPLICIT);
+                        });
+                pad(item,14,7);
+                devices.addView(item);
+                devices.addView(new Space(this),dp(8),1);
+            }
+        }
+        root.postDelayed(repeatSearch,8500);
+    }
+
+    private void busy(boolean active,String msg) {
+        for (View v:new View[]{code,secret,address,show,refresh,tabs[0],tabs[1],tabs[2]}) v.setEnabled(!active);
+        status.setText(msg);
+        status.setTextColor(active?BLUE:0xffb24738);
+        connect.setText(active?"取消连接":"连接电脑   →");
+    }
+    private void begin() {
+        String id=code.getText().toString().replaceAll("[ -]","");
+        String pw=secret.getText().toString().toUpperCase(Locale.ROOT).replaceAll("[ -]","");
+        String addr=address.getText().toString().trim();
+        if (!id.matches("[1-9][0-9]{8}")) { busy(false,"请填写电脑端的 9 位设备码"); return; }
+        if (!pw.matches("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}")) {
+            busy(false,"请填写电脑端的 10 位临时密码"); return;
+        }
+        try { if (route!=AUTO) DeskClient.endpoint(addr,route); }
+        catch (IOException e) { busy(false,e.getMessage()); return; }
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(secret.getWindowToken(),0);
+        prefs.edit().putString("code",id).putInt("route",route).putString("address"+route,addr).apply();
+        secret.setText("");
+        secret.setTransformationMethod(PasswordTransformationMethod.getInstance());
+        show.setText("显示");
+        busy(true,"正在连接…");
+        Session callback=new Session();
+        stopSearch();
+        client=callback.owner=new DeskClient(id,pw,route,addr,callback,
+                route==AUTO?WifiPath.find(this):null,nearby.get(id));
+        new Thread(client,"SunnyDesk-receive").start();
+    }
+
+    private final class Session implements DeskClient.Listener {
+        DeskClient owner;
+        void post(Runnable work) { runOnUiThread(()->{ if (client==owner) work.run(); }); }
+        public void status(String msg) { post(()->status.setText(msg)); }
+        public void connected(boolean control) { post(()->remote(control)); }
+        public void latency(int ms) { post(()->displayLatency(ms)); }
+        public void ended(String reason) { post(()->disconnect(reason)); }
+        public void frame(byte[] data) throws IOException {
+            BitmapFactory.Options opt=new BitmapFactory.Options();
+            opt.inJustDecodeBounds=true;
+            BitmapFactory.decodeByteArray(data,4,data.length-4,opt);
+            if (opt.outWidth<1 || opt.outHeight<1 || opt.outWidth>2560 || opt.outHeight>2560 ||
+                    !"image/jpeg".equals(opt.outMimeType)) throw new IOException();
+            opt.inJustDecodeBounds=false;
+            opt.inPreferredConfig=Bitmap.Config.RGB_565;
+            Bitmap bmp=BitmapFactory.decodeByteArray(data,4,data.length-4,opt);
+            if (bmp==null) throw new IOException();
+            int x=((data[0]&255)<<8)|(data[1]&255),y=((data[2]&255)<<8)|(data[3]&255);
+            post(()->{
+                desktop.show(bmp,x,y);
+                owner.acknowledge();
+            });
+        }
+    }
+
+    private void disconnect(String msg) {
+        if (fullscreen) setFull(false);
+        root.removeCallbacks(expireLatency);
+        DeskClient old=client;
+        client=null;
+        if (keys!=null) { keys.dismiss(); keys=null; }
+        if (desktop!=null) desktop.cancelTouch();
+        desktop=null;
+        toolbar=footer=exitFull=hint=latency=fullLatency=null;
+        if (old!=null) old.close();
+        if (!isFinishing() && !isDestroyed()) home(msg);
+    }
+
+    private static final String[] LEVELS={"流畅","均衡","高清"};
+    private void remote(boolean control) {
+        controlling=control;
+        bars(true);
+        root.removeAllViews();
+        LinearLayout page=line(true);
+        root.addView(page,new FrameLayout.LayoutParams(MATCH,MATCH));
+        LinearLayout top=line(false);
+        toolbar=top;
+        pad(top,10,5);
+        String id=prefs.getString("code","");
+        LinearLayout info=line(true);
+        info.addView(text(id+(control?"   控制":"   仅观看"),14,WHITE,true));
+        gap(info,2);
+        latency=text("",12,WHITE,true);
+        info.addView(latency);
+        flex(top,info);
+        quality=action(LEVELS[level],0xffc5dbff,0xff233756,13,()->{
+            level=(level+1)%3;
+            prefs.edit().putInt("level",level).apply();
+            quality.setText(LEVELS[level]);
+            client.quality(level);
+        });
+        top.addView(quality);
+        top.addView(new Space(this),dp(8),1);
+        top.addView(action("断开",WHITE,0xffcb4352,13,()->disconnect("已断开连接")));
+        page.addView(top);
+        desktop=new DesktopView(this,client,control);
+        page.addView(desktop,new LinearLayout.LayoutParams(MATCH,0,1));
+        hint=text(control?"轻点左击 · 长按右击 · 双指上下滚动 · 捏合缩放":"双指缩放和平移 · 电脑端仅允许观看",12,0xffa9bcdb,false);
+        hint.setGravity(Gravity.CENTER);
+        pad(hint,4,9);
+        page.addView(hint);
+        adjustHint();
+        HorizontalScrollView tools=new HorizontalScrollView(this);
+        footer=tools;
+        tools.setHorizontalScrollBarEnabled(false);
+        LinearLayout row=line(false);
+        pad(row,6,6);
+        tools.addView(row);
+        tool(row,"全屏",()->setFull(true));
+        if (control) {
+            tool(row,"键盘",this::keyboard);
+            tool(row,"↑ 滚轮",()->client.event(WHEEL,32768+240,0));
+            tool(row,"↓ 滚轮",()->client.event(WHEEL,32768-240,0));
+        }
+        tool(row,"适应",desktop::fit);
+        if (control) {
+            tool(row,"回车",()->client.shortcut(13));
+            tool(row,"退格",()->client.shortcut(8));
+            tool(row,"Esc",()->client.shortcut(27));
+            tool(row,"Tab",()->client.shortcut(9));
+        }
+        page.addView(tools);
+        exitFull=action("退出全屏",WHITE,0xb0263958,12,()->setFull(false));
+        exitFull.setVisibility(View.GONE);
+        FrameLayout.LayoutParams exitParams=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.END);
+        exitParams.setMargins(dp(8),dp(8),dp(8),dp(8));
+        root.addView(exitFull,exitParams);
+        fullLatency=text("",12,WHITE,true);
+        fullLatency.setBackground(box(0xd9142039,10,0));
+        pad(fullLatency,10,7);
+        fullLatency.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.START);
+        badge.setMargins(dp(8),dp(8),dp(8),dp(8));
+        root.addView(fullLatency,badge);
+        displayLatency(-1);
+        client.quality(level);
+    }
+
+    private void displayLatency(int ms) {
+        root.removeCallbacks(expireLatency);
+        if (latency==null) return;
+        String value=ms<0?"—":ms==0?"<1":Integer.toString(ms);
+        int color=ms<0?0xffb7c7dd:ms<100?0xff7de4bc:ms<250?0xffffd078:0xffff909d;
+        for (TextView label:new TextView[]{latency,fullLatency}) {
+            label.setText("延迟 "+value+" ms");
+            label.setTextColor(color);
+        }
+        if (ms>=0) root.postDelayed(expireLatency,4000);
+    }
+
+    private void setFull(boolean on) {
+        if (on==fullscreen) return;
+        if (on) normalOrientation=getRequestedOrientation();
+        fullscreen=on;
+        desktop.cancelTouch();
+        toolbar.setVisibility(on?View.GONE:View.VISIBLE);
+        footer.setVisibility(on?View.GONE:View.VISIBLE);
+        exitFull.setVisibility(on?View.VISIBLE:View.GONE);
+        fullLatency.setVisibility(on?View.VISIBLE:View.GONE);
+        adjustHint();
+        updateSystemBars();
+        setRequestedOrientation(on?ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:normalOrientation);
+    }
+
+    private void updateSystemBars() {
+        int flags=View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_FULLSCREEN|
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+        getWindow().getDecorView().setSystemUiVisibility(fullscreen?flags:0);
+    }
+
+    private void tool(LinearLayout row,String s,Runnable r) {
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(WRAP,dp(42));
+        params.setMargins(dp(3),0,dp(3),0);
+        row.addView(action(s,WHITE,0xff263958,13,r),params);
+    }
+
+    private void adjustHint() {
+        if (hint!=null) hint.setVisibility(fullscreen || getResources().getConfiguration().orientation==
+                Configuration.ORIENTATION_LANDSCAPE?View.GONE:View.VISIBLE);
+    }
+    public void onConfigurationChanged(Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        adjustHint();
+        if (fullscreen) updateSystemBars();
+    }
+
+    private void keyboard() {
+        if (!controlling || client==null) return;
+        LinearLayout box=line(true);
+        pad(box,16,14);
+        EditText entry=input("输入英文、数字或符号", InputType.TYPE_CLASS_TEXT|
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,48);
+        entry.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_ACTION_SEND);
+        box.addView(field(entry));
+        gap(box,8);
+        TextView description=text("请将电脑切换到英文输入法，每次最多 48 个字符。",12,MUTED,false);
+        box.addView(description);
+        gap(box,10);
+        LinearLayout shortcuts=line(false);
+        String[] names={"全选","复制","粘贴","撤销"};
+        int[] codes={65,67,86,90};
+        for (int i=0;i<4;i++) {
+            int vk=codes[i];
+            flex(shortcuts,action(names[i],BLUE,0xffedf4ff,13,()->client.shortcut(17,vk)));
+        }
+        box.addView(shortcuts);
+        gap(box,8);
+        LinearLayout special=line(false);
+        String[] labels={"←","↑","↓","→","回车"};
+        int[] vks={37,38,40,39,13};
+        for (int i=0;i<vks.length;i++) {
+            int vk=vks[i];
+            TextView key=action(labels[i],BLUE,0xffedf4ff,14,()->client.shortcut(vk));
+            pad(key,0,9);
+            flex(special,key);
+        }
+        box.addView(special);
+        gap(box,12);
+        Runnable commit=()->{
+            String s=entry.getText().toString();
+            if (!s.matches("[ -~]+")) {
+                description.setText("当前支持英文、数字和半角符号");
+                description.setTextColor(0xffc14050);
+                return;
+            }
+            for (char c:s.toCharArray()) type(c);
+            entry.setText("");
+            keys.dismiss();
+        };
+        entry.setOnEditorActionListener((v,id,event)->{
+            if (id==EditorInfo.IME_ACTION_SEND) { commit.run(); return true; }
+            return false;
+        });
+        box.addView(action("发送按键",WHITE,BLUE,15,commit));
+        ScrollView panel=new ScrollView(this);
+        panel.addView(box);
+        keys=new AlertDialog.Builder(this).setView(panel).create();
+        keys.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE|
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        keys.show();
+        entry.requestFocus();
+    }
+
+    private void type(char c) {
+        String plain="0123456789;=,-./"+"\u0060"+"[\\]' ";
+        String shifted=")!@#$%^&*(:+<_>?~{|}\"";
+        int[] vk={48,49,50,51,52,53,54,55,56,57,186,187,188,189,190,191,192,219,220,221,222,32};
+        if (c>='A' && c<='Z') client.shortcut(16,(int)c);
+        else if (c>='a' && c<='z') client.shortcut(Character.toUpperCase(c));
+        else if (plain.indexOf(c)>=0) client.shortcut(vk[plain.indexOf(c)]);
+        else if (shifted.indexOf(c)>=0) client.shortcut(16,vk[shifted.indexOf(c)]);
+    }
+
+    public void onBackPressed() {
+        if (fullscreen) { setFull(false); return; }
+        if (client==null) { super.onBackPressed(); return; }
+        long now=SystemClock.elapsedRealtime();
+        if (desktop!=null && now-lastBack>2000) {
+            lastBack=now;
+            Toast.makeText(this,"再按一次返回键断开连接",Toast.LENGTH_SHORT).show();
+        } else disconnect("已断开连接");
+    }
+
+    protected void onPause() {
+        if (desktop!=null) {
+            desktop.cancelTouch();
+            client.event(RELEASE,0,0);
+        }
+        super.onPause();
+    }
+    protected void onStart() {
+        super.onStart();
+        foreground=true;
+        scan(true);
+    }
+    protected void onStop() {
+        foreground=false;
+        stopSearch();
+        if (client!=null) disconnect("切到后台，已断开连接");
+        super.onStop();
+    }
+    protected void onDestroy() {
+        if (client!=null) disconnect("");
+        super.onDestroy();
+    }
+}

@@ -1,0 +1,10 @@
+.venv/
+.buildenv/
+build/
+dist/
+__pycache__/
+*.pyc
+SunnyDesk.spec
+sunny.ico
+
+android/.signing/

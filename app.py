@@ -1,0 +1,552 @@
+import asyncio
+import contextlib
+import ctypes
+from ctypes import wintypes
+import re
+import secrets
+import sys
+import threading
+
+from PyQt5.QtCore import (Qt, QObject, QSettings, QTimer, QSize, pyqtSignal,
+                          QRegularExpression)
+from PyQt5.QtGui import QRegularExpressionValidator, QFont, QPalette, QColor
+from PyQt5.QtNetwork import QNetworkInterface, QAbstractSocket
+from PyQt5.QtWidgets import (QApplication, QWidget, QFrame, QMainWindow, QDialog,
+                             QLineEdit, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QComboBox)
+from session import Node
+from transport import ALPHABET, Notice, address
+from viewer import Viewer
+from widgets import (BLUE, INK, MUTED, STYLE, Switch, DeviceArt, LatencyLabel, icon, label, button, tool)
+
+
+def grouped(code):
+    return " ".join((code[:3], code[3:6], code[6:]))
+
+
+def interfaces():
+    ips, broadcasts = [], []
+    for interface in QNetworkInterface.allInterfaces():
+        if not (interface.flags() & QNetworkInterface.IsUp and
+                interface.flags() & QNetworkInterface.IsRunning):
+            continue
+        for entry in interface.addressEntries():
+            if entry.ip().protocol() != QAbstractSocket.IPv4Protocol or entry.ip().isLoopback():
+                continue
+            ip = entry.ip().toString()
+            if ip.startswith("169.254."):
+                continue
+            ips.append(ip)
+            if not entry.broadcast().isNull():
+                broadcasts.append(entry.broadcast().toString())
+    return ips, broadcasts
+
+
+class Worker(QObject):
+    event = pyqtSignal(str, object)
+
+    def __init__(self, code):
+        super().__init__()
+        self.node = Node(code, self.event.emit)
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+        pending = asyncio.all_tasks(self.loop)
+        for task in pending:
+            task.cancel()
+        self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        self.loop.run_until_complete(self.loop.shutdown_asyncgens())
+        self.loop.close()
+
+    def call(self, func, *args):
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(func, *args)
+
+    def close(self):
+        self.call(self.loop.stop)
+        self.thread.join(3)
+
+
+def edit(hint):
+    obj = QLineEdit()
+    obj.setFixedHeight(49)
+    obj.setPlaceholderText(hint)
+    obj.setClearButtonEnabled(True)
+    obj.setMaxLength(128)
+    pal = obj.palette()
+    pal.setColor(QPalette.PlaceholderText, QColor("#94a4ba"))
+    obj.setPalette(pal)
+    return obj
+
+
+class Settings(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("连接设置")
+        self.setFixedWidth(486)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 24, 26, 24)
+        root.setSpacing(12)
+        root.addWidget(label("连接设置", 21, bold=True))
+        self.use_relay = QCheckBox("使用自建中继（跨网络连接）")
+        self.use_relay.setChecked(bool(parent.relay))
+        root.addWidget(self.use_relay)
+        self.relay = edit("中继域名或 IP，默认端口 47071")
+        self.relay.setText(parent.relay)
+        root.addWidget(self.relay)
+        root.addWidget(label("两台电脑需填写同一中继地址，例如 relay.example.com:47071", 12, MUTED))
+        root.addSpacing(6)
+        root.addWidget(label("指定对方的局域网 IP（可选）", 14, bold=True))
+        self.direct = edit("留空将通过设备码自动发现")
+        self.direct.setText(parent.direct)
+        root.addWidget(self.direct)
+        ips = label("本机 IPv4    " + ("   /   ".join(interfaces()[0]) or "未连接"), 12, MUTED)
+        ips.setWordWrap(True)
+        ips.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        root.addWidget(ips)
+        self.error = label("", 13, "#c13d43")
+        root.addWidget(self.error)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("取消", self.reject))
+        row.addWidget(button("保存设置", self.save, "blue"))
+        root.addLayout(row)
+        self.use_relay.toggled.connect(self.change)
+        self.change(self.use_relay.isChecked())
+
+    def change(self, enabled):
+        self.relay.setEnabled(enabled)
+        self.direct.setEnabled(not enabled)
+
+    def save(self):
+        try:
+            if self.use_relay.isChecked():
+                address(self.relay.text())
+            elif self.direct.text().strip():
+                address(self.direct.text())
+        except Notice as exc:
+            self.error.setText(str(exc))
+            return
+        self.accept()
+
+
+class Offer(QDialog):
+    def __init__(self, parent, peer, callback):
+        super().__init__(parent, Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
+        self.setWindowTitle("晴窗远程  ·  协助请求")
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setFixedWidth(438)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(25, 24, 25, 23)
+        root.setSpacing(16)
+        root.addWidget(label("允许对方访问这台电脑？", 21, bold=True))
+        root.addWidget(label(f"已通过临时密码验证    ·    {peer}", 14, BLUE))
+        note = label("仅向你认识并信任的人授权。对方将看到主屏幕的全部内容，允许控制后还可操作键盘和鼠标。", 14, MUTED)
+        note.setWordWrap(True)
+        root.addWidget(note)
+        self.seconds = 30
+        self.count = label("30 秒后自动拒绝", 13, MUTED)
+        root.addWidget(self.count)
+        row = QHBoxLayout()
+        row.addWidget(button("拒绝", self.reject))
+        row.addStretch()
+        row.addWidget(button("仅观看", lambda: self.done(1)))
+        row.addWidget(button("允许控制", lambda: self.done(2), "blue"))
+        root.addLayout(row)
+        self.finished.connect(lambda result: callback([None, "view", "control"][result]))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1000)
+
+    def tick(self):
+        self.seconds -= 1
+        self.count.setText(f"{self.seconds} 秒后自动拒绝")
+        if self.seconds <= 0:
+            self.timer.stop()
+            self.reject()
+
+
+class Sharing(QWidget):
+    def __init__(self, mode, stop):
+        super().__init__(None, Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
+        self.stop = stop
+        self.setWindowTitle("晴窗远程 · 正在共享")
+        self.handle = wintypes.HWND(int(self.winId()))
+        self.shortcut = ctypes.windll.user32.RegisterHotKey(self.handle, 1, 0x4006, 0x7A)
+        self.setStyleSheet("Sharing {background:#fff3e4; border:1px solid #ef9d57;}")
+        bar = QHBoxLayout(self)
+        bar.setContentsMargins(15, 7, 8, 7)
+        bar.addWidget(label("●  " + ("对方正在控制本机" if mode == "control" else "对方正在观看屏幕"),
+                            14, "#ae431d", True))
+        bar.addSpacing(12)
+        self.latency = LatencyLabel()
+        bar.addWidget(self.latency)
+        text = "立即断开   Ctrl+Shift+F11" if self.shortcut else "立即断开"
+        bar.addWidget(button(text, stop, "red", 34))
+        self.adjustSize()
+        area = QApplication.primaryScreen().availableGeometry()
+        self.move(area.right()-self.width()-12, area.top()+10)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+
+    def nativeEvent(self, kind, message):
+        msg = wintypes.MSG.from_address(int(message))
+        if msg.message == 0x0312 and msg.wParam == 1:
+            self.stop()
+            return True, 0
+        return False, 0
+
+    def hideEvent(self, event):
+        if self.shortcut:
+            ctypes.windll.user32.UnregisterHotKey(self.handle, 1)
+            self.shortcut = False
+        super().hideEvent(event)
+
+    def mousePressEvent(self, e):
+        self.anchor = e.pos()
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self.move(e.globalPos() - self.anchor)
+
+    def closeEvent(self, event):
+        self.stop()
+        event.accept()
+
+
+class Main(QMainWindow):
+    def __init__(self, settings=None):
+        super().__init__()
+        self.settings = settings or QSettings("SunnyDesk", "Client")
+        self.code = self.settings.value("code", "")
+        if not re.fullmatch("[1-9][0-9]{8}", self.code):
+            self.code = str(secrets.randbelow(900000000) + 100000000)
+            self.settings.setValue("code", self.code)
+        self.relay = self.settings.value("relay", "")
+        self.direct = self.settings.value("direct", "")
+        self.worker = Worker(self.code)
+        self.node = self.worker.node
+        self.password = self.node.password
+        self.worker.event.connect(self.on_event)
+        self.viewer = self.sharing = self.prompt = self.token = None
+        self.busy = False
+        self.setWindowTitle("晴窗远程  ·  SunnyDesk")
+        area = QApplication.primaryScreen().availableGeometry()
+        self.setFixedSize(max(820, min(924, area.width() - 20)),
+                          max(506, min(566, area.height() - 45)))
+        central = QWidget()
+        self.setCentralWidget(central)
+        base = QVBoxLayout(central)
+        base.setContentsMargins(32, 22, 32, 18)
+        base.setSpacing(0)
+        header = QHBoxLayout()
+        header.setSpacing(11)
+        logo = QLabel()
+        logo.setPixmap(icon("logo").pixmap(38, 38))
+        header.addWidget(logo)
+        header.addWidget(label("晴窗远程", 22, bold=True))
+        header.addWidget(label("SunnyDesk", 14, MUTED))
+        header.addStretch()
+        self.status = label("正在启动", 13, MUTED)
+        header.addWidget(self.status)
+        header.addSpacing(10)
+        self.config = button(" 连接设置", self.open_settings, height=36)
+        self.config.setIcon(icon("settings"))
+        self.config.setIconSize(QSize(18, 18))
+        header.addWidget(self.config)
+        base.addLayout(header)
+        base.addSpacing(22)
+        cards = QHBoxLayout()
+        cards.setSpacing(20)
+        cards.addWidget(self.make_local(), 1)
+        cards.addWidget(self.make_remote(), 1)
+        base.addLayout(cards, 1)
+        base.addSpacing(15)
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        shield = QLabel()
+        shield.setPixmap(icon("shield", "#7288a7").pixmap(17, 17))
+        footer.addWidget(shield)
+        self.note = label("", 13, MUTED)
+        footer.addWidget(self.note)
+        footer.addStretch()
+        self.route = label("", 12, MUTED)
+        footer.addWidget(self.route)
+        base.addLayout(footer)
+        self.message()
+        self.configure()
+        self.search_timer = QTimer(self)
+        self.search_timer.timeout.connect(self.search_lan)
+        self.search_timer.start(10000)
+
+    def make_local(self):
+        panel = QFrame()
+        panel.setObjectName("local")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(28, 24, 28, 25)
+        layout.setSpacing(0)
+        heading = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(7)
+        titles.addStretch()
+        titles.addWidget(label("我的设备", 23, bold=True))
+        titles.addWidget(label("将设备码和临时密码发给协助方", 13, MUTED))
+        titles.addStretch()
+        heading.addLayout(titles)
+        heading.addStretch()
+        heading.addWidget(DeviceArt())
+        layout.addLayout(heading)
+        layout.addSpacing(21)
+        self.code_text = label(grouped(self.code), 28, INK, True)
+        self.password_text = label("", 24, INK, True)
+        self.mask = tool("eye", "显示或隐藏临时密码", self.toggle_mask)
+        self.mask.setCheckable(True)
+        self.refresh = tool("refresh", "更换临时密码", lambda: self.worker.call(self.node.rotate))
+        self.set_password(self.password)
+        self.tiles = []
+        for title, field, copy, extras in [
+            ("设备码", self.code_text, lambda: self.copy(self.code), []),
+            ("临时密码", self.password_text, lambda: self.copy(self.password), [self.mask, self.refresh])]:
+            tile = QFrame()
+            tile.setObjectName("tile")
+            tile.setFixedHeight(91)
+            row = QHBoxLayout(tile)
+            row.setContentsMargins(17, 10, 10, 10)
+            row.setSpacing(2)
+            text = QVBoxLayout()
+            text.setSpacing(1)
+            text.addWidget(label(title, 13, MUTED))
+            field.setStyleSheet(field.styleSheet() + "font-family:Consolas;")
+            text.addWidget(field)
+            row.addLayout(text)
+            row.addStretch()
+            for item in extras:
+                row.addWidget(item)
+            row.addWidget(tool("copy", "复制" + title, copy))
+            layout.addWidget(tile)
+            self.tiles.append(tile)
+            layout.addSpacing(13)
+        layout.addStretch()
+        row = QHBoxLayout()
+        captions = QVBoxLayout()
+        captions.setSpacing(4)
+        captions.addWidget(label("允许接收协助请求", 14, bold=True))
+        captions.addWidget(label("每次连接都需要你手动确认", 12, MUTED))
+        row.addLayout(captions)
+        row.addStretch()
+        self.enabled = Switch()
+        self.enabled.setChecked(self.settings.value("enabled", True, type=bool))
+        self.enabled.toggled.connect(self.configure)
+        row.addWidget(self.enabled)
+        layout.addLayout(row)
+        return panel
+
+    def make_remote(self):
+        panel = QFrame()
+        panel.setObjectName("remote")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(30, 28, 30, 26)
+        layout.setSpacing(0)
+        layout.addWidget(label("连接远程设备", 23, bold=True))
+        layout.addSpacing(8)
+        self.finder = QWidget()
+        row = QHBoxLayout(self.finder)
+        row.setContentsMargins(0,0,0,0)
+        self.nearby = QComboBox()
+        self.nearby.setFixedHeight(35)
+        self.nearby.setAccessibleName("局域网内的电脑")
+        self.nearby.activated[int].connect(self.pick_device)
+        row.addWidget(self.nearby,1)
+        row.addWidget(tool("refresh","刷新局域网设备",lambda:self.search_lan(True)))
+        layout.addWidget(self.finder)
+        layout.addSpacing(14)
+        self.target = edit("请输入 9 位设备码")
+        self.target.setValidator(QRegularExpressionValidator(QRegularExpression("[0-9 -]{0,15}")))
+        self.secret = edit("请输入临时密码")
+        self.secret.setEchoMode(QLineEdit.Password)
+        self.secret.setClearButtonEnabled(False)
+        self.reveal = self.secret.addAction(icon("hidden"), QLineEdit.TrailingPosition)
+        self.reveal.triggered.connect(self.reveal_secret)
+        for text, field in [("对方设备码", self.target), ("临时密码", self.secret)]:
+            layout.addWidget(label(text, 14, bold=True))
+            layout.addSpacing(8)
+            layout.addWidget(field)
+            layout.addSpacing(18)
+        self.target.returnPressed.connect(self.secret.setFocus)
+        self.secret.returnPressed.connect(self.connect_device)
+        layout.addStretch()
+        self.start = button("连接设备   →", self.connect_device, "blue", 50)
+        self.start.setStyleSheet("font-size:16px;")
+        layout.addWidget(self.start)
+        return panel
+
+    def search_lan(self, manual=False):
+        if self.busy or self.relay or self.direct or self.nearby.view().isVisible():
+            return
+        if manual or not self.nearby.count():
+            self.nearby.clear()
+            self.nearby.addItem("正在查找局域网电脑…")
+        self.worker.call(self.node.browse, interfaces()[1])
+
+    def pick_device(self, index):
+        code = self.nearby.itemData(index)
+        if code:
+            self.target.setText(grouped(code))
+            self.secret.setFocus()
+
+    def copy(self, text):
+        QApplication.clipboard().setText(text)
+        self.message("已复制到剪贴板")
+
+    def set_password(self, password):
+        self.password = password
+        self.toggle_mask()
+
+    def toggle_mask(self):
+        hidden = self.mask.isChecked()
+        self.mask.setIcon(icon("hidden" if hidden else "eye"))
+        self.password_text.setText("••••• •••••" if hidden else self.password[:5]+" "+self.password[5:])
+
+    def reveal_secret(self):
+        hidden = self.secret.echoMode() == QLineEdit.Password
+        self.secret.setEchoMode(QLineEdit.Normal if hidden else QLineEdit.Password)
+        self.reveal.setIcon(icon("eye" if hidden else "hidden"))
+
+    def message(self, text=""):
+        self.note.setText(text or "只向可信任的人分享临时密码，连接结束后密码自动更换。")
+
+    def open_settings(self):
+        dlg = Settings(self)
+        if dlg.exec_() == QDialog.Accepted and not self.busy:
+            self.relay = dlg.relay.text().strip() if dlg.use_relay.isChecked() else ""
+            self.direct = dlg.direct.text().strip()
+            self.settings.setValue("relay", self.relay)
+            self.settings.setValue("direct", self.direct)
+            self.configure()
+        dlg.deleteLater()
+
+    def configure(self):
+        enabled = self.enabled.isChecked()
+        self.settings.setValue("enabled", enabled)
+        self.route.setText("自建中继" if self.relay else ("指定 IP 直连" if self.direct else "局域网直连"))
+        self.worker.call(self.node.configure, enabled, self.relay, self.direct)
+        self.worker.call(self.node.rotate)
+        self.finder.setVisible(not self.relay and not self.direct)
+        self.search_lan(True)
+
+    def connect_device(self):
+        if self.busy:
+            self.stop()
+            return
+        code = re.sub("[ -]", "", self.target.text())
+        password = re.sub("[ -]", "", self.secret.text().upper())
+        if len(code) != 9 or code == self.code:
+            self.message("请填写另一台电脑的 9 位设备码")
+            self.target.setFocus()
+        elif len(password) != 10 or any(ch not in ALPHABET for ch in password):
+            self.message("请输入对方显示的 10 位临时密码")
+            self.secret.setFocus()
+        else:
+            self.worker.call(self.node.connect, code, password, interfaces()[1])
+
+    def stop(self):
+        self.worker.call(self.node.stop)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        for widget in [self.config, self.enabled, self.target, self.secret, self.finder, *self.tiles]:
+            widget.setEnabled(not busy)
+        self.start.setText("取消连接" if busy else "连接设备   →")
+
+    def on_event(self, kind, data):
+        if kind == "status":
+            ready = data.endswith("已就绪")
+            self.status.setText("●  " + data)
+            self.status.setStyleSheet(f"font-size:13px;color:{'#13845e' if ready else MUTED};")
+        elif kind == "nearby":
+            if self.busy or self.nearby.view().isVisible() or self.direct or self.relay:
+                return
+            self.nearby.clear()
+            self.nearby.addItem(f"发现 {len(data)} 台电脑，点击选择" if data else "未发现电脑，可手动输入设备码")
+            for code, (ip, _) in sorted(data.items()):
+                self.nearby.addItem(grouped(code) + "    ·    " + ip, code)
+            current = self.target.text().replace(" ", "")
+            if current in data:
+                self.nearby.setCurrentIndex(self.nearby.findData(current))
+            elif not current and len(data) == 1:
+                self.nearby.setCurrentIndex(1)
+                self.target.setText(grouped(next(iter(data))))
+        elif kind == "message":
+            self.message(data)
+        elif kind == "password":
+            self.set_password(data)
+        elif kind == "dialing":
+            self.set_busy(True)
+            self.message("正在连接 " + grouped(data) + " …")
+        elif kind == "waiting":
+            self.secret.clear()
+            self.message("密码验证通过，等待对方确认…")
+        elif kind == "offer":
+            token, peer = data
+            self.set_busy(True)
+            self.prompt = Offer(self, peer, lambda mode: self.worker.call(self.node.decide, token, mode))
+            self.prompt.show()
+            self.prompt.activateWindow()
+            QApplication.alert(self.prompt)
+        elif kind == "hosting":
+            self.hide()
+            self.sharing = Sharing(data[1], self.stop)
+            self.sharing.show()
+        elif kind == "viewing":
+            token, code, mode = data
+            self.token = token
+            self.viewer = Viewer(grouped(code), mode,
+                                 lambda k, d: self.worker.call(self.node.enqueue, token, k, d), self.stop)
+            self.hide()
+            self.viewer.show()
+        elif kind == "latency":
+            window = self.viewer or self.sharing
+            if window:
+                window.latency.display(data)
+        elif kind == "frame":
+            if self.viewer and data[0] == self.token:
+                self.viewer.show_frame(data[1])
+        elif kind == "done":
+            for window in [self.viewer, self.sharing, self.prompt]:
+                if window:
+                    window.hide()
+                    window.deleteLater()
+            self.viewer = self.sharing = self.prompt = self.token = None
+            self.set_busy(False)
+            self.message(data)
+            self.showNormal()
+            self.raise_()
+
+    def closeEvent(self, event):
+        self.worker.close()
+        QApplication.quit()
+        event.accept()
+
+
+def application():
+    with contextlib.suppress(Exception):
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    app.setStyleSheet(STYLE)
+    app.setWindowIcon(icon("logo"))
+    return app
+
+
+if __name__ == "__main__":
+    app = application()
+    main = Main()
+    main.show()
+    sys.exit(app.exec_())
