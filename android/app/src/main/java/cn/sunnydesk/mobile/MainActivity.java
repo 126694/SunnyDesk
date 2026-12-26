@@ -14,7 +14,9 @@ import android.view.inputmethod.*;
 import android.widget.*;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
 import static cn.sunnydesk.mobile.DeskClient.*;
@@ -35,15 +37,18 @@ public final class MainActivity extends Activity {
     private final Runnable repeatSearch=()->scan(false);
     private boolean foreground;
     private int route,level=1;
-    private DeskClient client;
+    // Only approved sessions enter this list. The form owns at most one pending request.
+    private final ArrayList<Session> sessions=new ArrayList<>();
+    private Session pending,active,recent;
+    private boolean overview;
+    private TextView returnButton;
+    private LinearLayout deviceTabs;
     private DesktopView desktop;
     private View toolbar,footer;
     private TextView exitFull,latency,fullLatency;
     private int normalOrientation;
-    private final Runnable expireLatency=()->displayLatency(-1);
     private boolean fullscreen;
-    private AlertDialog keys;
-    private boolean controlling;
+    private AlertDialog dialog;
     private long lastBack;
     private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
     private LinearLayout line(boolean column) {
@@ -153,13 +158,16 @@ public final class MainActivity extends Activity {
         pad(title,10,0);
         brand.addView(title);
         flex(brand,text("SunnyDesk",13,MUTED,false));
+        returnButton=action("",BLUE,0xffe2edff,13,this::returnToSessions);
+        brand.addView(returnButton);
+        updateReturnButton();
         body.addView(brand);
         gap(body,21);
         LinearLayout intro=line(false);
         intro.setBackground(box(0xffe2edff,18,0xffd8e7ff));
         pad(intro,16,11);
         LinearLayout heading=line(true);
-        heading.addView(text("连接电脑",23,INK,true));
+        heading.addView(text(sessions.isEmpty()?"连接电脑":"添加电脑",23,INK,true));
         gap(heading,7);
         TextView help=text("打开电脑端晴窗远程\n开启「允许接收协助请求」",13,0xff516c93,false);
         help.setLineSpacing(dp(3),1);
@@ -199,7 +207,7 @@ public final class MainActivity extends Activity {
         card.addView(field(address));
         label(card,"电脑设备码");
         code=input("请输入 9 位设备码",InputType.TYPE_CLASS_NUMBER,9);
-        code.setText(prefs.getString("code",""));
+        if (sessions.isEmpty()) code.setText(prefs.getString("code",""));
         code.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         card.addView(field(code));
         label(card,"临时密码");
@@ -207,7 +215,7 @@ public final class MainActivity extends Activity {
         secret.setTypeface(Typeface.DEFAULT);
         secret.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         secret.setOnEditorActionListener((v,id,e)->{
-            if (id==EditorInfo.IME_ACTION_DONE && client==null) { begin(); return true; }
+            if (id==EditorInfo.IME_ACTION_DONE && pending==null) { begin(); return true; }
             return false;
         });
         LinearLayout pass=field(secret);
@@ -221,7 +229,7 @@ public final class MainActivity extends Activity {
         card.addView(pass);
         gap(card,22);
         connect=action("连接电脑   →",WHITE,BLUE,16,()->{
-            if (client==null) begin(); else disconnect("连接已取消");
+            if (pending==null) begin(); else cancelPending();
         });
         card.addView(connect,MATCH,dp(51));
         status=text(message,13,MUTED,false);
@@ -236,7 +244,7 @@ public final class MainActivity extends Activity {
     }
 
     private void switchMode(int next) {
-        if (client!=null) return;
+        if (pending!=null) return;
         stopSearch();
         nearby=Collections.emptyMap();
         devices.removeAllViews();
@@ -252,7 +260,7 @@ public final class MainActivity extends Activity {
         modeLabel.setText(next==AUTO?"手机和电脑需连接同一局域网":
                 next==DIRECT?"输入电脑的 IPv4 地址，默认端口 47069":"与电脑端填写同一中继，默认端口 47071");
         address.setHint(next==DIRECT?"例如 192.168.1.20":"中继域名或 IP:端口");
-        address.setText(prefs.getString("address"+next,""));
+        address.setText(next==DIRECT && !sessions.isEmpty()?"":prefs.getString("address"+next,""));
         scan(true);
     }
 
@@ -263,7 +271,7 @@ public final class MainActivity extends Activity {
     }
 
     private void scan(boolean manual) {
-        if (route!=AUTO || client!=null || !foreground) return;
+        if (route!=AUTO || pending!=null || active!=null || overview || !foreground) return;
         stopSearch();
         if (manual) modeLabel.setText("正在查找局域网电脑…");
         LanDiscovery active=new LanDiscovery();
@@ -281,12 +289,13 @@ public final class MainActivity extends Activity {
     private void finishScan(LanDiscovery active,Map<String,InetSocketAddress> found) {
         if (search!=active) return;
         search=null;
-        nearby=found==null?Collections.emptyMap():found;
+        nearby=found==null?Collections.emptyMap():new LinkedHashMap<>(found);
+        if (found!=null) for (Session s:sessions) nearby.remove(s.id);
         devices.removeAllViews();
         choices.setVisibility(nearby.isEmpty()?View.GONE:View.VISIBLE);
         if (nearby.isEmpty()) {
             modeLabel.setText(found==null?"请检查 Wi-Fi 和本地网络权限":
-                    "未发现电脑，请检查同一 Wi-Fi 和电脑端版本");
+                    sessions.isEmpty()?"未发现电脑，请检查同一 Wi-Fi 和电脑端版本":"未发现其他空闲电脑，可刷新或指定 IP");
         } else {
             modeLabel.setText("发现 "+nearby.size()+" 台电脑，点选设备");
             if (nearby.size()==1 && code.length()==0 && !code.hasFocus())
@@ -295,7 +304,7 @@ public final class MainActivity extends Activity {
                 String ip=nearby.get(id).getAddress().getHostAddress();
                 TextView item=action(id.substring(0,3)+" "+id.substring(3,6)+" "+id.substring(6)+"\n"+ip,
                         BLUE,0xffeaf2ff,14,()->{
-                            if (client!=null) return;
+                            if (pending!=null) return;
                             code.setText(id);
                             secret.requestFocus();
                             getSystemService(InputMethodManager.class).showSoftInput(secret,InputMethodManager.SHOW_IMPLICIT);
@@ -315,10 +324,15 @@ public final class MainActivity extends Activity {
         connect.setText(active?"取消连接":"连接电脑   →");
     }
     private void begin() {
+        if (pending!=null || active!=null || overview || !foreground) return;
         String id=code.getText().toString().replaceAll("[ -]","");
         String pw=secret.getText().toString().toUpperCase(Locale.ROOT).replaceAll("[ -]","");
         String addr=address.getText().toString().trim();
         if (!id.matches("[1-9][0-9]{8}")) { busy(false,"请填写电脑端的 9 位设备码"); return; }
+        for (Session s:sessions) if (s.id.equals(id)) {
+            busy(false,"这台电脑已连接，请从设备总览中选择");
+            return;
+        }
         if (!pw.matches("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}")) {
             busy(false,"请填写电脑端的 10 位临时密码"); return;
         }
@@ -330,21 +344,62 @@ public final class MainActivity extends Activity {
         secret.setTransformationMethod(PasswordTransformationMethod.getInstance());
         show.setText("显示");
         busy(true,"正在连接…");
-        Session callback=new Session();
         stopSearch();
-        client=callback.owner=new DeskClient(id,pw,route,addr,callback,
-                route==AUTO?WifiPath.find(this):null,nearby.get(id));
-        new Thread(client,"SunnyDesk-receive").start();
+        pending=new Session(id,pw,addr);
+        new Thread(pending.owner,"SunnyDesk-receive").start();
     }
 
     private final class Session implements DeskClient.Listener {
-        DeskClient owner;
-        void post(Runnable work) { runOnUiThread(()->{ if (client==owner) work.run(); }); }
-        public void status(String msg) { post(()->status.setText(msg)); }
-        public void connected(boolean control) { post(()->remote(control)); }
-        public void latency(int ms) { post(()->displayLatency(ms)); }
-        public void ended(String reason) { post(()->disconnect(reason)); }
+        final String id;
+        final DeskClient owner;
+        boolean control,closed;
+        int qualityLevel=level,ms=-1;
+        Bitmap image;
+        int cursorX,cursorY;
+        ImageView preview;
+        TextView delay;
+        final Runnable expire=()->{ ms=-1; displayLatency(this); };
+
+        // The receiver reads this flag. All view and session state stays on the UI thread.
+        volatile boolean focused;
+        private long nextPreview;
+
+        Session(String id,String password,String addr) {
+            this.id=id;
+            owner=new DeskClient(id,password,route,addr,this,
+                    route==AUTO?WifiPath.find(MainActivity.this):null,nearby.get(id));
+        }
+
+        void post(Runnable work) { runOnUiThread(()->{ if (!closed) work.run(); }); }
+        public void status(String msg) { post(()->{ if (pending==this) status.setText(msg); }); }
+        public void connected(boolean allowed) {
+            post(()->{
+                if (pending!=this) return;
+                pending=null;
+                control=allowed;
+                sessions.add(this);
+                remote(this);
+            });
+        }
+        public void latency(int value) {
+            post(()->{
+                ms=value;
+                displayLatency(this);
+                root.removeCallbacks(expire);
+                root.postDelayed(expire,4000);
+            });
+        }
+        public void ended(String reason) { post(()->disconnect(this,reason)); }
+
         public void frame(byte[] data) throws IOException {
+            // Keep ACK order and the host's latency measurement intact. Only decode
+            // a small preview four times per second for non-selected desktops.
+            boolean previewOnly=!focused;
+            long now=SystemClock.elapsedRealtime();
+            if (previewOnly && now<nextPreview) {
+                post(owner::acknowledge);
+                return;
+            }
             BitmapFactory.Options opt=new BitmapFactory.Options();
             opt.inJustDecodeBounds=true;
             BitmapFactory.decodeByteArray(data,4,data.length-4,opt);
@@ -352,57 +407,248 @@ public final class MainActivity extends Activity {
                     !"image/jpeg".equals(opt.outMimeType)) throw new IOException();
             opt.inJustDecodeBounds=false;
             opt.inPreferredConfig=Bitmap.Config.RGB_565;
+            if (previewOnly) {
+                nextPreview=now+250;
+                opt.inSampleSize=1;
+                while (Math.max(opt.outWidth,opt.outHeight)/opt.inSampleSize>640)
+                    opt.inSampleSize*=2;
+            }
             Bitmap bmp=BitmapFactory.decodeByteArray(data,4,data.length-4,opt);
             if (bmp==null) throw new IOException();
             int x=((data[0]&255)<<8)|(data[1]&255),y=((data[2]&255)<<8)|(data[3]&255);
             post(()->{
-                desktop.show(bmp,x,y);
+                image=bmp;
+                cursorX=x;
+                cursorY=y;
+                if (active==this) desktop.show(bmp,x,y);
+                if (preview!=null) preview.setImageBitmap(bmp);
                 owner.acknowledge();
             });
         }
+
+        void close() {
+            closed=true;
+            root.removeCallbacks(expire);
+            preview=null;
+            delay=null;
+            image=null;
+            owner.close();
+        }
     }
 
-    private void disconnect(String msg) {
+    private void updateReturnButton() {
+        returnButton.setVisibility(sessions.isEmpty()?View.GONE:View.VISIBLE);
+        returnButton.setText("已连接 "+sessions.size()+" 台");
+    }
+
+    private void cancelPending() {
+        if (pending!=null) disconnect(pending,"连接已取消");
+    }
+
+    private void returnToSessions() {
+        cancelPending();
+        if (sessions.size()==1) remote(sessions.get(0));
+        else if (!sessions.isEmpty()) showOverview();
+    }
+
+    private void releaseInput() {
+        if (desktop!=null) {
+            desktop.cancelTouch();
+            active.owner.event(RELEASE,0,0);
+        }
+    }
+
+    private void leavePage() {
+        stopSearch();
         if (fullscreen) setFull(false);
-        root.removeCallbacks(expireLatency);
-        DeskClient old=client;
-        client=null;
-        if (keys!=null) { keys.dismiss(); keys=null; }
-        if (desktop!=null) desktop.cancelTouch();
+        if (dialog!=null) { dialog.dismiss(); dialog=null; }
+        releaseInput();
+        if (active!=null) {
+            active.focused=false;
+            active.owner.quality(0);
+            active=null;
+        }
+        if (overview) for (Session s:sessions) {
+            s.preview=null;
+            s.delay=null;
+        }
+        overview=false;
+        lastBack=0;
         desktop=null;
-        toolbar=footer=exitFull=hint=latency=fullLatency=null;
-        if (old!=null) old.close();
+        deviceTabs=null;
+        toolbar=footer=exitFull=hint=quality=latency=fullLatency=null;
+        secret.setText("");
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
+        root.removeAllViews();
+    }
+
+    private void addDevice() {
+        leavePage();
+        home("");
+    }
+
+    private void disconnect(Session s,String msg) {
+        if (s==pending) {
+            pending=null;
+            s.close();
+            busy(false,msg);
+            scan(false);
+            return;
+        }
+        if (!sessions.remove(s)) return;
+        boolean selected=active==s;
+        boolean lastPage=sessions.isEmpty() && (selected || overview);
+        if (selected || lastPage) leavePage();
+        s.close();
+        if (recent==s) recent=null;
+        if (lastPage) {
+            home(msg);
+            return;
+        }
+        if (selected || overview) showOverview();
+        else if (active!=null) refreshTabs();
+        else updateReturnButton();
+        Toast.makeText(this,s.id+" · "+msg,Toast.LENGTH_SHORT).show();
+    }
+
+    private void disconnectAll(String msg) {
+        leavePage();
+        if (pending!=null) pending.close();
+        pending=recent=null;
+        for (Session s:sessions) s.close();
+        sessions.clear();
         if (!isFinishing() && !isDestroyed()) home(msg);
     }
 
-    private static final String[] LEVELS={"流畅","均衡","高清"};
-    private void remote(boolean control) {
-        controlling=control;
-        bars(true);
-        root.removeAllViews();
+    private void confirmDisconnectAll() {
+        dialog=new AlertDialog.Builder(this)
+                .setTitle("断开全部 "+sessions.size()+" 台电脑？")
+                .setMessage("重新连接时需要输入新的临时密码，并由每台电脑确认。")
+                .setNegativeButton("取消",null)
+                .setPositiveButton("全部断开",(d,which)->disconnectAll("已断开全部连接"))
+                .show();
+    }
+
+    private void showOverview() {
+        if (sessions.isEmpty()) return;
+        leavePage();
+        overview=true;
+        bars(false);
         LinearLayout page=line(true);
+        page.setKeepScreenOn(true);
         root.addView(page,new FrameLayout.LayoutParams(MATCH,MATCH));
         LinearLayout top=line(false);
-        toolbar=top;
+        pad(top,16,12);
+        flex(top,text("设备总览 · "+sessions.size(),20,INK,true));
+        if (sessions.size()>1)
+            top.addView(action("全部断开",0xffb53744,0,13,this::confirmDisconnectAll));
+        top.addView(action("＋ 添加",WHITE,BLUE,14,this::addDevice));
+        page.addView(top);
+        TextView help=text("点按画面切换设备，预览时不会发送键鼠操作",13,MUTED,false);
+        pad(help,16,4);
+        page.addView(help);
+        ScrollView scroll=new ScrollView(this);
+        page.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
+        LinearLayout grid=line(true);
+        pad(grid,8,4);
+        scroll.addView(grid);
+        int columns=Math.max(1,getResources().getConfiguration().screenWidthDp/300);
+        columns=Math.min(columns,sessions.size());
+        for (int i=0;i<sessions.size();i+=columns) {
+            LinearLayout row=line(false);
+            grid.addView(row);
+            for (int j=0;j<columns;j++) {
+                int index=i+j;
+                View item=index<sessions.size()?previewCard(sessions.get(index)):new Space(this);
+                LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,WRAP,1);
+                cell.setMargins(dp(6),dp(6),dp(6),dp(6));
+                row.addView(item,cell);
+            }
+        }
+    }
+
+    private View previewCard(Session s) {
+        LinearLayout card=line(true);
+        card.setBackground(box(DARK,14,0));
+        pad(card,10,8);
+        LinearLayout info=line(false);
+        flex(info,text(s.id,16,WHITE,true));
+        s.delay=text("",12,WHITE,true);
+        info.addView(s.delay);
+        displayLatency(s);
+        card.addView(info);
+        gap(card,8);
+        s.preview=new ImageView(this) {
+            protected void onMeasure(int w,int h) {
+                int width=MeasureSpec.getSize(w);
+                setMeasuredDimension(width,width*9/16);
+            }
+        };
+        s.preview.setContentDescription("切换到 "+s.id);
+        s.preview.setBackgroundColor(0xff0d1526);
+        s.preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        s.preview.setImageBitmap(s.image);
+        s.preview.setOnClickListener(v->remote(s));
+        card.addView(s.preview,MATCH,WRAP);
+        gap(card,6);
+        LinearLayout bottom=line(false);
+        flex(bottom,action(s.control?"进入控制":"仅观看",0xffc5dbff,0xff263958,14,()->remote(s)));
+        bottom.addView(action("断开",0xffffa4ad,0,13,()->disconnect(s,"已断开连接")));
+        card.addView(bottom);
+        return card;
+    }
+
+    private void refreshTabs() {
+        deviceTabs.removeAllViews();
+        HorizontalScrollView strip=(HorizontalScrollView)deviceTabs.getParent();
+        strip.setVisibility(sessions.size()>1?View.VISIBLE:View.GONE);
+        for (Session s:sessions) {
+            TextView tab=action(s.id,s==active?WHITE:0xffc5dbff,s==active?BLUE:0xff263958,13,()->remote(s));
+            pad(tab,12,8);
+            tab.setSelected(s==active);
+            deviceTabs.addView(tab);
+            deviceTabs.addView(new Space(this),dp(6),1);
+            if (s==active) strip.post(()->strip.scrollTo(Math.max(0,tab.getRight()-strip.getWidth()+dp(10)),0));
+        }
+    }
+
+    private static final String[] LEVELS={"流畅","均衡","高清"};
+    private void remote(Session s) {
+        if (s.closed || s==active) return;
+        leavePage();
+        active=recent=s;
+        s.focused=true;
+        DeskClient client=s.owner;
+        boolean control=s.control;
+        bars(true);
+        LinearLayout page=line(true);
+        root.addView(page,new FrameLayout.LayoutParams(MATCH,MATCH));
+        LinearLayout header=line(true);
+        toolbar=header;
+        page.addView(header);
+        LinearLayout top=line(false);
+        header.addView(top);
         pad(top,10,5);
-        String id=prefs.getString("code","");
         LinearLayout info=line(true);
-        info.addView(text(id+(control?"   控制":"   仅观看"),14,WHITE,true));
+        info.addView(text(s.id+(control?"   控制":"   仅观看"),14,WHITE,true));
         gap(info,2);
         latency=text("",12,WHITE,true);
         info.addView(latency);
         flex(top,info);
-        quality=action(LEVELS[level],0xffc5dbff,0xff233756,13,()->{
-            level=(level+1)%3;
-            prefs.edit().putInt("level",level).apply();
-            quality.setText(LEVELS[level]);
-            client.quality(level);
-        });
-        top.addView(quality);
-        top.addView(new Space(this),dp(8),1);
-        top.addView(action("断开",WHITE,0xffcb4352,13,()->disconnect("已断开连接")));
-        page.addView(top);
+        top.addView(action("总览",0xffc5dbff,0xff233756,13,this::showOverview));
+        top.addView(new Space(this),dp(5),1);
+        top.addView(action("＋ 添加",WHITE,BLUE,13,this::addDevice));
+        top.addView(new Space(this),dp(5),1);
+        top.addView(action("断开",WHITE,0xffcb4352,13,()->disconnect(s,"已断开连接")));
+        HorizontalScrollView strip=new HorizontalScrollView(this);
+        strip.setHorizontalScrollBarEnabled(false);
+        header.addView(strip);
+        deviceTabs=line(false);
+        pad(deviceTabs,10,5);
+        strip.addView(deviceTabs);
+        refreshTabs();
         desktop=new DesktopView(this,client,control);
+        if (s.image!=null) desktop.show(s.image,s.cursorX,s.cursorY);
         page.addView(desktop,new LinearLayout.LayoutParams(MATCH,0,1));
         hint=text(control?"轻点左击 · 长按右击 · 双指上下滚动 · 捏合缩放":"双指缩放和平移 · 电脑端仅允许观看",12,0xffa9bcdb,false);
         hint.setGravity(Gravity.CENTER);
@@ -416,8 +662,16 @@ public final class MainActivity extends Activity {
         pad(row,6,6);
         tools.addView(row);
         tool(row,"全屏",()->setFull(true));
+        quality=action(LEVELS[s.qualityLevel],0xffc5dbff,0xff233756,13,()->{
+            s.qualityLevel=(s.qualityLevel+1)%3;
+            level=s.qualityLevel;
+            prefs.edit().putInt("level",level).apply();
+            quality.setText(LEVELS[level]);
+            client.quality(level);
+        });
+        row.addView(quality,WRAP,dp(42));
         if (control) {
-            tool(row,"键盘",this::keyboard);
+            tool(row,"键盘",()->keyboard(s));
             tool(row,"↑ 滚轮",()->client.event(WHEEL,32768+240,0));
             tool(row,"↓ 滚轮",()->client.event(WHEEL,32768-240,0));
         }
@@ -441,20 +695,25 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.START);
         badge.setMargins(dp(8),dp(8),dp(8),dp(8));
         root.addView(fullLatency,badge);
-        displayLatency(-1);
-        client.quality(level);
+        displayLatency(s);
+        client.quality(s.qualityLevel);
     }
 
-    private void displayLatency(int ms) {
-        root.removeCallbacks(expireLatency);
-        if (latency==null) return;
+    private void displayLatency(Session s) {
+        int ms=s.ms;
         String value=ms<0?"—":ms==0?"<1":Integer.toString(ms);
         int color=ms<0?0xffb7c7dd:ms<100?0xff7de4bc:ms<250?0xffffd078:0xffff909d;
-        for (TextView label:new TextView[]{latency,fullLatency}) {
-            label.setText("延迟 "+value+" ms");
-            label.setTextColor(color);
+        String label="延迟 "+value+" ms";
+        if (s.delay!=null) {
+            s.delay.setText(label);
+            s.delay.setTextColor(color);
         }
-        if (ms>=0) root.postDelayed(expireLatency,4000);
+        if (active==s) {
+            latency.setText(label);
+            latency.setTextColor(color);
+            fullLatency.setText(s.id+"   "+label);
+            fullLatency.setTextColor(color);
+        }
     }
 
     private void setFull(boolean on) {
@@ -490,11 +749,13 @@ public final class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration cfg) {
         super.onConfigurationChanged(cfg);
         adjustHint();
+        if (overview) showOverview();
         if (fullscreen) updateSystemBars();
     }
 
-    private void keyboard() {
-        if (!controlling || client==null) return;
+    private void keyboard(Session target) {
+        if (active!=target || !target.control) return;
+        DeskClient client=target.owner;
         LinearLayout box=line(true);
         pad(box,16,14);
         EditText entry=input("输入英文、数字或符号", InputType.TYPE_CLASS_TEXT|
@@ -526,15 +787,16 @@ public final class MainActivity extends Activity {
         box.addView(special);
         gap(box,12);
         Runnable commit=()->{
+            if (active!=target) return;
             String s=entry.getText().toString();
             if (!s.matches("[ -~]+")) {
                 description.setText("当前支持英文、数字和半角符号");
                 description.setTextColor(0xffc14050);
                 return;
             }
-            for (char c:s.toCharArray()) type(c);
+            for (char c:s.toCharArray()) type(client,c);
             entry.setText("");
-            keys.dismiss();
+            dialog.dismiss();
         };
         entry.setOnEditorActionListener((v,id,event)->{
             if (id==EditorInfo.IME_ACTION_SEND) { commit.run(); return true; }
@@ -543,14 +805,14 @@ public final class MainActivity extends Activity {
         box.addView(action("发送按键",WHITE,BLUE,15,commit));
         ScrollView panel=new ScrollView(this);
         panel.addView(box);
-        keys=new AlertDialog.Builder(this).setView(panel).create();
-        keys.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE|
+        dialog=new AlertDialog.Builder(this).setView(panel).create();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE|
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        keys.show();
+        dialog.show();
         entry.requestFocus();
     }
 
-    private void type(char c) {
+    private void type(DeskClient client,char c) {
         String plain="0123456789;=,-./"+"\u0060"+"[\\]' ";
         String shifted=")!@#$%^&*(:+<_>?~{|}\"";
         int[] vk={48,49,50,51,52,53,54,55,56,57,186,187,188,189,190,191,192,219,220,221,222,32};
@@ -562,19 +824,23 @@ public final class MainActivity extends Activity {
 
     public void onBackPressed() {
         if (fullscreen) { setFull(false); return; }
-        if (client==null) { super.onBackPressed(); return; }
+        if (pending!=null) { cancelPending(); return; }
+        if (sessions.isEmpty()) { super.onBackPressed(); return; }
+        if (overview) {
+            remote(recent!=null?recent:sessions.get(0));
+            return;
+        }
+        if (active==null) { returnToSessions(); return; }
+        if (sessions.size()>1) { showOverview(); return; }
         long now=SystemClock.elapsedRealtime();
-        if (desktop!=null && now-lastBack>2000) {
+        if (lastBack==0 || now-lastBack>2000) {
             lastBack=now;
             Toast.makeText(this,"再按一次返回键断开连接",Toast.LENGTH_SHORT).show();
-        } else disconnect("已断开连接");
+        } else disconnect(active,"已断开连接");
     }
 
     protected void onPause() {
-        if (desktop!=null) {
-            desktop.cancelTouch();
-            client.event(RELEASE,0,0);
-        }
+        releaseInput();
         super.onPause();
     }
     protected void onStart() {
@@ -585,11 +851,12 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         foreground=false;
         stopSearch();
-        if (client!=null) disconnect("切到后台，已断开连接");
+        if (pending!=null || !sessions.isEmpty()) disconnectAll("切到后台，已断开全部连接");
         super.onStop();
     }
     protected void onDestroy() {
-        if (client!=null) disconnect("");
+        stopSearch();
+        if (pending!=null || !sessions.isEmpty()) disconnectAll("");
         super.onDestroy();
     }
 }
