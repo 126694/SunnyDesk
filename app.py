@@ -10,35 +10,19 @@ import threading
 from PyQt5.QtCore import (Qt, QObject, QSettings, QTimer, QSize, pyqtSignal,
                           QRegularExpression)
 from PyQt5.QtGui import QRegularExpressionValidator, QFont, QPalette, QColor
-from PyQt5.QtNetwork import QNetworkInterface, QAbstractSocket
 from PyQt5.QtWidgets import (QApplication, QWidget, QFrame, QMainWindow, QDialog,
                              QLineEdit, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QComboBox)
 from session import Node
-from transport import ALPHABET, Notice, address
+from transport import ALPHABET, Notice, address, local_networks
 from viewer import Viewer
 from widgets import (BLUE, INK, MUTED, STYLE, Switch, DeviceArt, LatencyLabel, icon, label, button, tool)
 
 
+VERSION = "1.4"
+
+
 def grouped(code):
     return " ".join((code[:3], code[3:6], code[6:]))
-
-
-def interfaces():
-    ips, broadcasts = [], []
-    for interface in QNetworkInterface.allInterfaces():
-        if not (interface.flags() & QNetworkInterface.IsUp and
-                interface.flags() & QNetworkInterface.IsRunning):
-            continue
-        for entry in interface.addressEntries():
-            if entry.ip().protocol() != QAbstractSocket.IPv4Protocol or entry.ip().isLoopback():
-                continue
-            ip = entry.ip().toString()
-            if ip.startswith("169.254."):
-                continue
-            ips.append(ip)
-            if not entry.broadcast().isNull():
-                broadcasts.append(entry.broadcast().toString())
-    return ips, broadcasts
 
 
 class Worker(QObject):
@@ -103,7 +87,8 @@ class Settings(QDialog):
         self.direct = edit("留空将通过设备码自动发现")
         self.direct.setText(parent.direct)
         root.addWidget(self.direct)
-        ips = label("本机 IPv4    " + ("   /   ".join(interfaces()[0]) or "未连接"), 12, MUTED)
+        addresses = [ip for ip, network in local_networks().items() if not network.is_loopback]
+        ips = label("本机 IPv4    " + ("   /   ".join(addresses) or "未连接"), 12, MUTED)
         ips.setWordWrap(True)
         ips.setTextInteractionFlags(Qt.TextSelectableByMouse)
         root.addWidget(ips)
@@ -232,7 +217,7 @@ class Main(QMainWindow):
         self.worker.event.connect(self.on_event)
         self.viewer = self.sharing = self.prompt = self.token = None
         self.busy = False
-        self.setWindowTitle("晴窗远程  ·  SunnyDesk")
+        self.setWindowTitle(f"晴窗远程  ·  SunnyDesk {VERSION}")
         area = QApplication.primaryScreen().availableGeometry()
         self.setFixedSize(max(820, min(924, area.width() - 20)),
                           max(506, min(566, area.height() - 45)))
@@ -247,7 +232,7 @@ class Main(QMainWindow):
         logo.setPixmap(icon("logo").pixmap(38, 38))
         header.addWidget(logo)
         header.addWidget(label("晴窗远程", 22, bold=True))
-        header.addWidget(label("SunnyDesk", 14, MUTED))
+        header.addWidget(label(f"SunnyDesk {VERSION}", 14, MUTED))
         header.addStretch()
         self.status = label("正在启动", 13, MUTED)
         header.addWidget(self.status)
@@ -383,12 +368,12 @@ class Main(QMainWindow):
         return panel
 
     def search_lan(self, manual=False):
-        if self.busy or self.relay or self.direct or self.nearby.view().isVisible():
+        if self.busy or self.relay or self.direct:
             return
-        if manual or not self.nearby.count():
+        if not self.nearby.count() or (manual and not self.nearby.view().isVisible()):
             self.nearby.clear()
             self.nearby.addItem("正在查找局域网电脑…")
-        self.worker.call(self.node.browse, interfaces()[1])
+        self.worker.call(self.node.browse)
 
     def pick_device(self, index):
         code = self.nearby.itemData(index)
@@ -449,7 +434,7 @@ class Main(QMainWindow):
             self.message("请输入对方显示的 10 位临时密码")
             self.secret.setFocus()
         else:
-            self.worker.call(self.node.connect, code, password, interfaces()[1])
+            self.worker.call(self.node.connect, code, password)
 
     def stop(self):
         self.worker.call(self.node.stop)
@@ -466,18 +451,36 @@ class Main(QMainWindow):
             self.status.setText("●  " + data)
             self.status.setStyleSheet(f"font-size:13px;color:{'#13845e' if ready else MUTED};")
         elif kind == "nearby":
-            if self.busy or self.nearby.view().isVisible() or self.direct or self.relay:
+            if self.busy or self.direct or self.relay:
                 return
-            self.nearby.clear()
-            self.nearby.addItem(f"发现 {len(data)} 台电脑，点击选择" if data else "未发现电脑，可手动输入设备码")
+            # Keep the popup and existing rows alive while discovery completes.
+            picker = self.nearby
+            resize_popup = picker.view().isVisible() and picker.count() != len(data) + 1
+            if not picker.count():
+                picker.addItem("")
+            picker.setItemText(0, f"发现 {len(data)} 台电脑，点击选择" if data else "未发现电脑，请检查对方接入开关")
+            picker.setToolTip("确认对方显示“局域网已就绪”。如网络阻止广播，可在连接设置中指定对方 IPv4。" if not data else "")
+            for index in range(picker.count() - 1, 0, -1):
+                if picker.itemData(index) not in data:
+                    picker.removeItem(index)
             for code, (ip, _) in sorted(data.items()):
-                self.nearby.addItem(grouped(code) + "    ·    " + ip, code)
+                title = grouped(code) + "    ·    " + ip
+                index = picker.findData(code)
+                if index < 0:
+                    picker.addItem(title, code)
+                else:
+                    picker.setItemText(index, title)
             current = self.target.text().replace(" ", "")
             if current in data:
                 self.nearby.setCurrentIndex(self.nearby.findData(current))
             elif not current and len(data) == 1:
                 self.nearby.setCurrentIndex(1)
                 self.target.setText(grouped(next(iter(data))))
+            else:
+                picker.setCurrentIndex(0)
+            if resize_popup:
+                # Qt otherwise leaves only the original "searching" row visible.
+                picker.showPopup()
         elif kind == "message":
             self.message(data)
         elif kind == "password":
@@ -520,6 +523,7 @@ class Main(QMainWindow):
                     window.deleteLater()
             self.viewer = self.sharing = self.prompt = self.token = None
             self.set_busy(False)
+            self.search_lan(True)
             self.message(data)
             self.showNormal()
             self.raise_()

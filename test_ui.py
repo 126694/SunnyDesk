@@ -1,9 +1,10 @@
 """Qt tests operate on hidden widgets and synthetic frames."""
 import unittest
-from PyQt5.QtCore import QPoint, Qt
+from unittest.mock import patch
+from PyQt5.QtCore import QPoint, Qt, QSettings, QTemporaryDir
 from PyQt5.QtGui import QImage
 
-from app import application, Viewer, Offer, Sharing
+from app import application, Main, Viewer, Offer, Sharing
 from desktop import MOVE, EVENT
 from test_sessions import Pattern
 
@@ -12,6 +13,35 @@ class Interface(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = application()
+
+    def test_results_while_picker_open(self):
+        temp = QTemporaryDir()
+        settings = QSettings(temp.filePath("test.ini"), QSettings.IniFormat)
+        settings.setValue("enabled", False)
+        with patch("app.Worker.call"):
+            window = Main(settings)
+            window.search_timer.stop()
+        self.addCleanup(window.worker.close)
+        self.addCleanup(window.deleteLater)
+        picker = window.nearby
+        window.setAttribute(Qt.WA_DontShowOnScreen)
+        picker.view().window().setAttribute(Qt.WA_DontShowOnScreen)
+        window.show()
+        picker.showPopup()
+        self.app.processEvents()
+        self.assertTrue(picker.view().isVisible())
+        height = picker.view().height()
+        window.on_event("nearby", {"123456789": ("192.168.0.2", 47069)})
+        self.app.processEvents()
+        self.assertEqual(picker.findData("123456789"), 1)
+        self.assertGreater(picker.view().height(), height)
+        with patch.object(window.worker, "call") as refresh:
+            window.search_lan()
+            refresh.assert_called_once()
+        picker.hidePopup()
+        window.target.setText("234 567 890")
+        window.on_event("nearby", {"123456789": ("192.168.0.2", 47069)})
+        self.assertEqual(window.target.text(), "234 567 890")
 
     def test_viewer(self):
         out = []

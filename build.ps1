@@ -1,4 +1,4 @@
-param([string]$Python = ".\.buildenv\Scripts\python.exe")
+param([string]$Python = ".\.buildenv\Scripts\python.exe", [string]$OutputDirectory = "dist")
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Python)) {
@@ -9,8 +9,8 @@ if (-not (Test-Path -LiteralPath $Python)) {
 }
 & $Python -c "import ssl; assert ssl.HAS_PSK; from app import application, icon; app=application(); assert icon('logo').pixmap(96,96).save('sunny.ico')"
 if ($LASTEXITCODE) { throw "Python 3.13 with TLS-PSK and PyQt5 required" }
-& $Python -m PyInstaller --noconfirm --onefile --windowed --name SunnyDesk --icon sunny.ico --noupx --exclude-module tkinter --exclude-module PyQt5.QtWebEngineWidgets app.py
+& $Python -m PyInstaller --noconfirm --onefile --windowed --name SunnyDesk --version-file windows-version.txt --distpath $OutputDirectory --icon sunny.ico --noupx --exclude-module tkinter --exclude-module PyQt5.QtWebEngineWidgets app.py
 if ($LASTEXITCODE) { throw "Build failed" }
-Copy-Item -LiteralPath relay.py -Destination dist
-if (Test-Path -LiteralPath README.md) { Copy-Item -LiteralPath README.md -Destination dist }
+Copy-Item -LiteralPath relay.py -Destination $OutputDirectory
+if (Test-Path -LiteralPath README.md) { Copy-Item -LiteralPath README.md -Destination $OutputDirectory }
 

@@ -2,6 +2,7 @@
 import asyncio
 import ctypes
 import io
+import ipaddress
 import socket
 import unittest
 from unittest.mock import patch
@@ -162,6 +163,34 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.host.configure(False)
         await asyncio.sleep(.05)
         self.assertEqual(await transport.search_lan(["127.0.0.1"]),{})
+
+    async def test_lan_adapter_selection(self):
+        networks = {ip: ipaddress.ip_network((ip, prefix), strict=False)
+                    for ip, prefix in [("127.0.0.1", 8), ("10.2.3.8", 23),
+                                       ("192.168.1.42", 24), ("10.0.0.1", 32)]}
+        with patch.object(transport, "local_networks", return_value=networks):
+            paths = transport.discovery_paths()
+        self.assertEqual([p[0] for p in paths], ["10.2.3.8", "192.168.1.42"])
+        self.assertEqual([p[2][0] for p in paths], ["10.2.3.255", "192.168.1.255"])
+        for _, _, targets in paths:
+            self.assertIn(transport.GROUP, targets)
+
+    async def test_discovery_survives_unavailable_adapter(self):
+        await self.start()
+        loopback = ipaddress.ip_network("127.0.0.0/8")
+        paths = [("192.0.2.123", None, ("127.0.0.1",)),
+                 ("127.0.0.1", loopback, ("127.255.255.255",))]
+        with patch.object(transport, "discovery_paths", return_value=paths):
+            endpoint = ("127.0.0.1", transport.LAN_PORT)
+            self.assertEqual(await transport.search_lan(), {self.host.code: endpoint})
+            self.assertEqual(await transport.discover(self.host.code, None), endpoint)
+            self.viewer.connect(self.host.code, self.host.password)
+            await until(lambda: self.host.offer)
+            self.host.decide(self.host.token, "control")
+            await until(lambda: any(k == "frame" for k, _ in self.viewer_events))
+            self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 201, 302))
+            await until(lambda: len(self.sent) == 1)
+            self.assertEqual(self.sent[0].data.mouse.dx, 201)
 
     async def test_desktop_in_memory(self):
         self.assertEqual(ctypes.sizeof(Input), 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)

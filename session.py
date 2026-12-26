@@ -129,13 +129,13 @@ class Node:
         self.session = asyncio.create_task(self.run(True, self.code, self.password, peer, sock))
         return self.session
 
-    def connect(self, code, password, broadcasts):
+    def connect(self, code, password, broadcasts=None):
         if self.session:
             self.notify("message", "已有连接正在进行")
             return
         self.session = asyncio.create_task(self.run(False, code, password, broadcasts))
 
-    def browse(self, broadcasts):
+    def browse(self, broadcasts=None):
         if self.session or self.relay or self.direct:
             return
         if self.browse_task and not self.browse_task.done():

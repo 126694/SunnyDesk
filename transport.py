@@ -93,23 +93,32 @@ def local_networks():
 async def answer_queries(udp, code, port, available=lambda: True):
     loop = asyncio.get_running_loop()
     networks = {}
+    joined = set()
     refresh = 0
     suffix = struct.pack("!H", port)
     while True:
         try:
             if loop.time() >= refresh:
-                updated = local_networks()
-                for ip in updated.keys() - networks.keys():
+                networks = local_networks()
+                for ip in joined - networks.keys():
+                    with contextlib.suppress(OSError):
+                        udp.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP,
+                                       socket.inet_aton(GROUP) + socket.inet_aton(ip))
+                    joined.discard(ip)
+                # A Wi-Fi adapter may have an address before it can join a group.
+                # Retry failed joins, including after sleep or a network change.
+                for ip in networks.keys() - joined:
                     with contextlib.suppress(OSError):
                         udp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
                                        socket.inet_aton(GROUP) + socket.inet_aton(ip))
-                networks = updated
-                refresh = loop.time() + 8
-            data, peer = await asyncio.wait_for(loop.sock_recvfrom(udp, 512), 9)
+                        joined.add(ip)
+                refresh = loop.time() + 3
+            data, peer = await asyncio.wait_for(loop.sock_recvfrom(udp, 512), 3)
+            if not available() or not any(ipaddress.ip_address(peer[0]) in n for n in networks.values()):
+                continue
             if data == MAGIC + code.encode():
                 await loop.sock_sendto(udp, data + suffix, peer)
-            elif (len(data) == len(FIND) + 8 and data.startswith(FIND) and available()
-                  and any(ipaddress.ip_address(peer[0]) in n for n in networks.values())):
+            elif len(data) == len(FIND) + 8 and data.startswith(FIND):
                 reply = HERE + data[-8:] + code.encode() + suffix
                 await loop.sock_sendto(udp, reply, peer)
         except TimeoutError:
@@ -118,38 +127,75 @@ async def answer_queries(udp, code, port, available=lambda: True):
             await asyncio.sleep(.1)
 
 
-async def search_lan(broadcasts, code=None):
-    """Return code -> responding endpoint. A nonce filters unrelated/stale replies."""
+def discovery_paths(broadcasts=None):
+    """Explicit destinations keep loopback tests isolated from LAN traffic."""
+    if broadcasts:
+        return [("", None, tuple(dict.fromkeys(broadcasts)))]
+    paths = []
+    for ip, network in local_networks().items():
+        if network.is_loopback or network.prefixlen >= 31:
+            continue
+        targets = (str(network.broadcast_address), "255.255.255.255", GROUP)
+        paths.append((ip, network, targets))
+    return paths
+
+
+async def search_lan(broadcasts=None, code=None):
+    """Use a separate UDP source address, multicast interface and receiver per LAN."""
     loop = asyncio.get_running_loop()
     nonce = secrets.token_bytes(8)
     query = MAGIC + code.encode() if code else FIND + nonce
     prefix = query if code else HERE + nonce
+    suffix = struct.pack("!H", LAN_PORT)
     found = {}
-    targets = list(dict.fromkeys(broadcasts or ["255.255.255.255"]))
-    if "127.0.0.1" not in targets:
-        targets.extend(["255.255.255.255", GROUP])
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        udp.setblocking(False)
-        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        udp.bind(("", 0))
-        for _ in range(4 if code else 3):
-            for ip in targets:
-                with contextlib.suppress(OSError):
-                    await loop.sock_sendto(udp, query, (ip, LAN_PORT))
-            try:
-                async with asyncio.timeout(.75 if code else .55):
-                    while True:
-                        data, peer = await loop.sock_recvfrom(udp, 512)
-                        if peer[1] != LAN_PORT or not data.startswith(prefix):
-                            continue
-                        if len(data) != len(prefix) + (2 if code else 11) or data[-2:] != struct.pack("!H", LAN_PORT):
-                            continue
-                        if code:
-                            return {code: (peer[0], LAN_PORT)}
-                        if len(found) < 64 and re.fullmatch(rb"[1-9][0-9]{8}", data[-11:-2]):
-                            found[data[-11:-2].decode()] = (peer[0], LAN_PORT)
-            except (TimeoutError, OSError):
-                pass
+
+    async def probe(source, network, targets):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.setblocking(False)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                udp.bind((source, 0))
+                if source:
+                    try:
+                        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(source))
+                        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                    except OSError:
+                        targets = tuple(t for t in targets if t != GROUP)
+                for _ in range(4 if code else 3):
+                    for ip in targets:
+                        with contextlib.suppress(OSError):
+                            await loop.sock_sendto(udp, query, (ip, LAN_PORT))
+                    try:
+                        async with asyncio.timeout(.75 if code else .55):
+                            while True:
+                                data, peer = await loop.sock_recvfrom(udp, 512)
+                                if peer[1] != LAN_PORT or not data.startswith(prefix):
+                                    continue
+                                if network and ipaddress.ip_address(peer[0]) not in network:
+                                    continue
+                                if len(data) != len(prefix) + (2 if code else 11) or data[-2:] != suffix:
+                                    continue
+                                if code:
+                                    found[code] = peer
+                                    return
+                                if len(found) < 64 and re.fullmatch(rb"[1-9][0-9]{8}", data[-11:-2]):
+                                    found.setdefault(data[-11:-2].decode(), peer)
+                    except (TimeoutError, OSError):
+                        continue
+        except OSError:
+            # A disconnected adapter must not interrupt other interfaces.
+            return
+
+    tasks = [asyncio.create_task(probe(*path)) for path in discovery_paths(broadcasts)]
+    try:
+        for task in asyncio.as_completed(tasks):
+            await task
+            if code and code in found:
+                break
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return found
 
 
