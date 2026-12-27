@@ -1,5 +1,6 @@
 """Session state lives on one asyncio loop. Only the UI can grant an offer."""
 import asyncio
+import ctypes
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import secrets
@@ -18,6 +19,7 @@ class Node:
         self.capture = capture
         self.controls = controls
         self.password = net.new_password()
+        self.custom_password = ""
         self.listener = self.session = self.offer = self.queue = None
         self.relay = self.direct = ""
         self.failures = deque(maxlen=5)
@@ -28,11 +30,14 @@ class Node:
         self.nearby = {}
         self.nearby_until = 0
 
-    def configure(self, enabled, relay="", direct=""):
+    def configure(self, enabled, relay="", direct="", custom_password=None):
         if self.verifying:
             self.stop()
         elif self.session:
             return
+        if custom_password is not None:
+            self.custom_password = custom_password
+            self.rotate()
         if self.listener:
             self.listener.cancel()
             self.listener = None
@@ -49,8 +54,8 @@ class Node:
         if self.verifying:
             self.stop()
         if not self.session or self.verifying:
-            self.password = net.new_password()
-            self.notify("password", self.password)
+            self.password = self.custom_password or net.new_password()
+            self.notify("password", "" if self.custom_password else self.password)
 
     def stop(self):
         if self.session:
@@ -255,10 +260,13 @@ class Node:
         # Frames and ACKs are ordered on the same stream, even through the relay.
         sent_at = deque()
         controls = self.controls()
-        quality = 1
+        quality, fps, monitor = 1, 15, 0
+        display_count = 1
+        negotiated = False
+        generation = ready = 0
 
         async def inputs():
-            nonlocal quality
+            nonlocal quality, fps, monitor, negotiated, generation, ready
             deadline = total = count = 0
             while True:
                 kind, data = await receive(reader, 16)
@@ -266,7 +274,10 @@ class Node:
                     if not sent_at:
                         raise Notice("收到无对应画面的确认")
                     now = time.monotonic()
-                    total += now - sent_at.popleft()
+                    when, frame_generation = sent_at.popleft()
+                    total += now - when
+                    if frame_generation == generation:
+                        ready = generation
                     count += 1
                     credits.release()
                     if now >= deadline:
@@ -277,42 +288,81 @@ class Node:
                         # Only new viewers opt in. Legacy clients require frame-only traffic.
                         if data == b"L":
                             await send(writer, b"L", ms.to_bytes(4, "big"))
-                elif kind == b"I" and mode == "control" and len(data) == EVENT.size:
+                elif kind == b"I" and mode == "control" and ready == generation and len(data) == EVENT.size:
                     controls.process(data)
                 elif kind == b"Q" and data in (b"\0", b"\1", b"\2"):
                     quality = data[0]
+                elif kind == b"D" and data == b"":
+                    # Old viewers never request metadata and keep their 15 FPS stream.
+                    if not negotiated:
+                        negotiated, fps = True, 30
+                elif negotiated and kind == b"P" and len(data) == 1 and data[0] in (15, 30, 60):
+                    fps = data[0]
+                elif negotiated and kind == b"M" and len(data) == 1 and data[0] < display_count and data[0] != monitor:
+                    controls.release()
+                    monitor = data[0]
+                    generation += 1
 
         async def frames():
+            nonlocal display_count
             loop = asyncio.get_running_loop()
             worker = ThreadPoolExecutor(1)
             capture = None
             try:
                 capture = await loop.run_in_executor(worker, self.capture)
+                displays = getattr(capture, "displays", None)
+                display_count = min(255, len(displays)) if displays else 1
+                previous = None
+                mapped = None
+                next_frame = 0
                 while True:
                     await asyncio.wait_for(credits.acquire(), 12)
-                    start = time.monotonic()
-                    frame = await loop.run_in_executor(worker, capture.grab, quality)
+                    if next_frame > loop.time():
+                        await asyncio.sleep(next_frame - loop.time())
+                    next_frame = max(next_frame, loop.time() - 0.003) + 1 / fps
+                    current = generation
+                    if displays and mapped != monitor:
+                        controls.select(displays[monitor], capture.virtual)
+                        mapped = monitor
+                    args = (quality, monitor) if displays else (quality,)
+                    frame = await loop.run_in_executor(worker, capture.grab, *args)
+                    if current != generation:
+                        credits.release()
+                        continue
+                    info = bytes((display_count, monitor, fps))
+                    if negotiated and info != previous:
+                        await send(writer, b"D", info)
+                        self.notify("display", info)
+                        previous = info
                     if len(frame) > net.MAX_FRAME:
                         raise Notice("画面过大，请降低画质")
-                    sent_at.append(time.monotonic())
+                    sent_at.append((time.monotonic(), current))
                     await send(writer, b"F", frame)
-                    await asyncio.sleep(max(0, 1 / 15 - (time.monotonic() - start)))
             finally:
                 if capture:
                     worker.submit(capture.close)
                 worker.shutdown(wait=False)
 
+        # Windows' default timer tick can be almost a whole 60 FPS frame.
+        high_resolution = ctypes.windll.winmm.timeBeginPeriod(1) == 0
         try:
             await net.paired(inputs(), frames())
         finally:
+            if high_resolution:
+                ctypes.windll.winmm.timeEndPeriod(1)
             controls.release()
 
     async def view(self, reader, writer):
+        await send(writer, b"D")
+
         async def frames():
             while True:
                 kind, data = await receive(reader)
                 if kind == b"L" and len(data) == 4:
                     self.notify("latency", int.from_bytes(data, "big"))
+                    continue
+                if kind == b"D" and len(data) == 3 and data[1] < data[0] and data[2] in (15, 30, 60):
+                    self.notify("display", data)
                     continue
                 if kind != b"F" or len(data) < 8:
                     raise Notice("远程画面无效")

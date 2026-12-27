@@ -4,7 +4,8 @@ from unittest.mock import patch
 from PyQt5.QtCore import QPoint, Qt, QSettings, QTemporaryDir
 from PyQt5.QtGui import QImage
 
-from app import application, Main, Viewer, Offer, Sharing
+from app import application, Main, Viewer, Offer, Sharing, Settings
+from passwords import store_password, load_password, connection_password
 from desktop import MOVE, EVENT
 from test_sessions import Pattern
 
@@ -42,6 +43,48 @@ class Interface(unittest.TestCase):
         window.target.setText("234 567 890")
         window.on_event("nearby", {"123456789": ("192.168.0.2", 47069)})
         self.assertEqual(window.target.text(), "234 567 890")
+
+    def test_password_settings(self):
+        temp = QTemporaryDir()
+        settings = QSettings(temp.filePath("test.ini"), QSettings.IniFormat)
+        secret = "Desk-Private!42"
+        store_password(settings, secret)
+        self.assertNotIn(secret, settings.value("protectedPassword"))
+        self.assertEqual(load_password(settings), secret)
+        self.assertEqual(connection_password(secret), secret)
+        self.assertEqual(connection_password("abcde 23456"), "ABCDE23456")
+        self.assertFalse(connection_password("short"))
+        with patch("app.Worker.call"):
+            window = Main(settings)
+        self.addCleanup(window.worker.close)
+        self.addCleanup(window.deleteLater)
+        self.assertTrue(window.password_copy.isHidden())
+        self.assertNotIn(secret, window.password_text.text())
+        dialog = Settings(window)
+        dialog.new_password.setText(secret)
+        dialog.save()
+        self.assertFalse(dialog.result())
+        dialog.repeat_password.setText(secret)
+        dialog.save()
+        self.assertTrue(dialog.result())
+        store_password(settings, "")
+        self.assertFalse(load_password(settings))
+
+    def test_viewer_display_switch(self):
+        out = []
+        v = Viewer("123 456 789", "view", lambda *args: out.append(args), lambda: None)
+        self.assertFalse(v.rate.isEnabled())
+        v.display_info(2, 0, 30)
+        v.change_rate(2)
+        v.switch_monitor(1)
+        self.assertEqual(out, [(b"P", bytes([60])), (b"M", bytes([1]))])
+        v.show_frame(Pattern().grab(0))
+        self.assertIsNone(v.screen.frame)
+        v.display_info(2, 1, 60)
+        v.show_frame(Pattern().grab(0))
+        self.assertIsNotNone(v.screen.frame)
+        self.assertEqual(v.monitors.currentIndex(), 1)
+        v.close()
 
     def test_viewer(self):
         out = []

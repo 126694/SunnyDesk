@@ -20,6 +20,15 @@ public class Peer implements DeskClient.Listener {
     }
     DeskClient client;
     int frames;
+    boolean switched;
+    public void display(int count,int index,int fps) {
+        System.out.println("DISPLAY="+count+","+index+","+fps);
+        if (count==2 && index==0 && fps==30) {
+            client.rate(60);
+            client.monitor(1);
+        }
+        if (count==2 && index==1 && fps==60) switched=true;
+    }
     public void status(String s) { System.out.println(s); }
     public void latency(int ms) { System.out.println("LATENCY="+ms); }
     public void ended(String s) { System.out.println(s); }
@@ -31,11 +40,15 @@ public class Peer implements DeskClient.Listener {
     }
     public void frame(byte[] frame) throws IOException {
         if ((frame[4]&255)!=255 || (frame[5]&255)!=216) throw new IOException();
+        if (switched && frame[0]!=1) throw new IOException("Wrong display");
         client.acknowledge();
         if (++frames==5) { System.out.println("OK"); client.close(); }
     }
     public static void main(String[] args) throws Exception {
         verifyGestures();
+        if (!DeskClient.connectionPassword("AbcdE 23456").equals("ABCDE23456") ||
+                !DeskClient.connectionPassword("Desk-MixedCase!4").equals("Desk-MixedCase!4") ||
+                !DeskClient.connectionPassword("short").isEmpty()) throw new AssertionError("password");
         Peer p=new Peer();
         String password=new BufferedReader(new InputStreamReader(System.in)).readLine();
         if (args[1].equals("0")) {

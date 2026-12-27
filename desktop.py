@@ -1,11 +1,12 @@
-"""Primary monitor capture and interactive Windows input. No background service."""
+"""Selected monitor capture and interactive Windows input. No background service."""
 import ctypes as c
-import io
+import contextlib
 import struct
 from ctypes import wintypes as w
 
 from mss import MSS
-from PIL import Image
+from PyQt5.QtCore import Qt, QBuffer, QIODevice
+from PyQt5.QtGui import QImage
 
 user32 = c.WinDLL("user32", use_last_error=True)
 EVENT = struct.Struct("!BHH")
@@ -47,6 +48,12 @@ class Controls:
         self.emit = emit
         self.keys = set()
         self.buttons = set()
+        self.geometry = None
+
+    def select(self, monitor, virtual):
+        self.release()
+        self.geometry = (monitor, virtual)
+
 
     def mouse(self, flag, x=0, y=0, data=0):
         self.emit(Input(0, InputData(mouse=Mouse(x, y, data, flag, 0, 0))))
@@ -66,7 +73,13 @@ class Controls:
     def process(self, data):
         kind, x, y = EVENT.unpack(data)
         if kind == MOVE:
-            self.mouse(0x8001, x, y)
+            if self.geometry:
+                mon, virtual = self.geometry
+                x = virtual_axis(x, mon, virtual, "left", "width")
+                y = virtual_axis(y, mon, virtual, "top", "height")
+                self.mouse(0xC001, x, y)  # ABSOLUTE | VIRTUALDESK | MOVE
+            else:
+                self.mouse(0x8001, x, y)
         elif kind == DOWN and x in BUTTONS:
             self.buttons.add(x)
             self.mouse(BUTTONS[x][0])
@@ -85,27 +98,78 @@ class Controls:
             self.release()
 
 
+def virtual_axis(value, mon, virtual, start, extent):
+    pixel = mon[start] - virtual[start] + round(value * (mon[extent] - 1) / 65535)
+    return min(65535, max(0, int((pixel + .5) * 65536 / virtual[extent])))
+
+
+def open_camera(mon):
+    # DXGI numbers outputs per GPU. Match Windows desktop rectangles, not indices.
+    import dxcam
+    for device, outputs in enumerate(dxcam.DXFactory().outputs):
+        for index, output in enumerate(outputs):
+            output.update_desc()
+            rect = output.desc.DesktopCoordinates
+            if (output.attached_to_desktop and (rect.left, rect.top) == (mon["left"], mon["top"])
+                    and output.resolution == (mon["width"], mon["height"])):
+                return dxcam.create(device_idx=device, output_idx=index,
+                                    output_color="BGRA", processor_backend="numpy")
+    return None
+
+
 class Capture:
     def __init__(self):
         self.screen = MSS()
+        self.virtual = self.screen.monitors[0]
+        self.displays = sorted(self.screen.monitors[1:], key=lambda m: not m.get("is_primary"))
+        self.camera = None
+        self.index = None
 
-    def grab(self, quality):
-        mon = next((m for m in self.screen.monitors[1:] if m.get("is_primary")),
-                   self.screen.monitors[1])
-        raw = self.screen.grab(mon)
-        image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    def release_camera(self):
+        if self.camera is not None:
+            with contextlib.suppress(Exception):
+                self.camera.release()
+            self.camera = None
+
+    def grab(self, quality, index=0):
+        mon = self.displays[index]
+        if self.index != index:
+            self.release_camera()
+            self.index = index
+            with contextlib.suppress(Exception):
+                self.camera = open_camera(mon)
+        image = None
+        if self.camera is not None:
+            try:
+                raw = self.camera.grab(copy=False, new_frame_only=False)
+                if raw is not None:
+                    if raw.shape != (mon["height"], mon["width"], 4):
+                        raise ValueError("Display changed")
+                    image = QImage(raw.ctypes.data, raw.shape[1], raw.shape[0],
+                                   raw.strides[0], QImage.Format_RGB32)
+            except Exception:
+                self.release_camera()
+        if image is None:
+            raw = self.screen.grab(mon)
+            image = QImage(raw.raw, raw.width, raw.height, QImage.Format_RGB32)
         size, jpeg = [(1152, 45), (1600, 62), (2560, 82)][quality]
-        image.thumbnail((size, size), Image.Resampling.BILINEAR)
+        if max(image.width(), image.height()) > size:
+            image = image.scaled(size, size, Qt.KeepAspectRatio,
+                                 Qt.SmoothTransformation if quality == 2 else Qt.FastTransformation)
         point = w.POINT()
         user32.GetCursorPos(c.byref(point))
-        x = int(65534 * (point.x - mon["left"]) / max(1, raw.width - 1))
-        y = int(65534 * (point.y - mon["top"]) / max(1, raw.height - 1))
-        if not (0 <= x < 65535 and 0 <= y < 65535):
+        x, y = point.x - mon["left"], point.y - mon["top"]
+        if 0 <= x < mon["width"] and 0 <= y < mon["height"]:
+            x = round(65534 * x / max(1, mon["width"] - 1))
+            y = round(65534 * y / max(1, mon["height"] - 1))
+        else:
             x = y = 65535
-        output = io.BytesIO()
-        output.write(CURSOR.pack(x, y))
-        image.save(output, "JPEG", quality=jpeg)
-        return output.getvalue()
+        output = QBuffer()
+        output.open(QIODevice.WriteOnly)
+        if not image.save(output, "JPEG", jpeg):
+            raise OSError("JPEG encoding failed")
+        return CURSOR.pack(x, y) + bytes(output.data())
 
     def close(self):
+        self.release_camera()
         self.screen.close()

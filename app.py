@@ -13,12 +13,13 @@ from PyQt5.QtGui import QRegularExpressionValidator, QFont, QPalette, QColor
 from PyQt5.QtWidgets import (QApplication, QWidget, QFrame, QMainWindow, QDialog,
                              QLineEdit, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QComboBox)
 from session import Node
-from transport import ALPHABET, Notice, address, local_networks
+from transport import Notice, address, local_networks
+from passwords import connection_password, load_password, store_password, valid_custom
 from viewer import Viewer
 from widgets import (BLUE, INK, MUTED, STYLE, Switch, DeviceArt, LatencyLabel, icon, label, button, tool)
 
 
-VERSION = "1.4"
+VERSION = "1.5"
 
 
 def grouped(code):
@@ -92,6 +93,20 @@ class Settings(QDialog):
         ips.setWordWrap(True)
         ips.setTextInteractionFlags(Qt.TextSelectableByMouse)
         root.addWidget(ips)
+        self.fixed = parent.fixed
+        self.custom = QCheckBox("本机使用自定义密码（每次接入仍需确认）")
+        self.custom.setChecked(bool(self.fixed))
+        root.addWidget(self.custom)
+        root.addWidget(label("12–64 位可见英文字符、数字或符号，区分大小写，不含空格。", 12, MUTED))
+        row = QHBoxLayout()
+        self.new_password = edit("留空保留原密码" if self.fixed else "设置新密码")
+        self.repeat_password = edit("再次输入密码")
+        for field in (self.new_password, self.repeat_password):
+            field.setEchoMode(QLineEdit.Password)
+            field.setEnabled(self.custom.isChecked())
+            self.custom.toggled.connect(field.setEnabled)
+            row.addWidget(field)
+        root.addLayout(row)
         self.error = label("", 13, "#c13d43")
         root.addWidget(self.error)
         row = QHBoxLayout()
@@ -115,6 +130,17 @@ class Settings(QDialog):
         except Notice as exc:
             self.error.setText(str(exc))
             return
+        value = self.new_password.text()
+        if self.custom.isChecked():
+            if value != self.repeat_password.text():
+                self.error.setText("两次密码输入不一致")
+                return
+            if not valid_custom(value or self.fixed):
+                self.error.setText("请设置 12–64 位密码，使用英文字母、数字或符号")
+                return
+            self.fixed = value or self.fixed
+        else:
+            self.fixed = ""
         self.accept()
 
 
@@ -128,8 +154,8 @@ class Offer(QDialog):
         root.setContentsMargins(25, 24, 25, 23)
         root.setSpacing(16)
         root.addWidget(label("允许对方访问这台电脑？", 21, bold=True))
-        root.addWidget(label(f"已通过临时密码验证    ·    {peer}", 14, BLUE))
-        note = label("仅向你认识并信任的人授权。对方将看到主屏幕的全部内容，允许控制后还可操作键盘和鼠标。", 14, MUTED)
+        root.addWidget(label(f"已通过密码验证    ·    {peer}", 14, BLUE))
+        note = label("仅向你认识并信任的人授权。对方可查看并切换本机所有显示器。允许控制后还可操作键盘和鼠标。", 14, MUTED)
         note.setWordWrap(True)
         root.addWidget(note)
         self.seconds = 30
@@ -167,6 +193,8 @@ class Sharing(QWidget):
         bar.addWidget(label("●  " + ("对方正在控制本机" if mode == "control" else "对方正在观看屏幕"),
                             14, "#ae431d", True))
         bar.addSpacing(12)
+        self.display = label("", 12, MUTED)
+        bar.addWidget(self.display)
         self.latency = LatencyLabel()
         bar.addWidget(self.latency)
         text = "立即断开   Ctrl+Shift+F11" if self.shortcut else "立即断开"
@@ -211,6 +239,12 @@ class Main(QMainWindow):
             self.settings.setValue("code", self.code)
         self.relay = self.settings.value("relay", "")
         self.direct = self.settings.value("direct", "")
+        failed = False
+        try:
+            self.fixed = load_password(self.settings)
+        except (ValueError, OSError, TypeError):
+            self.fixed = ""
+            failed = True
         self.worker = Worker(self.code)
         self.node = self.worker.node
         self.password = self.node.password
@@ -262,6 +296,8 @@ class Main(QMainWindow):
         base.addLayout(footer)
         self.message()
         self.configure()
+        if failed:
+            self.message("无法读取自定义密码，当前使用临时密码。请在连接设置中重新设置。")
         self.search_timer = QTimer(self)
         self.search_timer.timeout.connect(self.search_lan)
         self.search_timer.start(10000)
@@ -277,7 +313,7 @@ class Main(QMainWindow):
         titles.setSpacing(7)
         titles.addStretch()
         titles.addWidget(label("我的设备", 23, bold=True))
-        titles.addWidget(label("将设备码和临时密码发给协助方", 13, MUTED))
+        titles.addWidget(label("仅向可信任的协助方提供连接信息", 13, MUTED))
         titles.addStretch()
         heading.addLayout(titles)
         heading.addStretch()
@@ -289,7 +325,6 @@ class Main(QMainWindow):
         self.mask = tool("eye", "显示或隐藏临时密码", self.toggle_mask)
         self.mask.setCheckable(True)
         self.refresh = tool("refresh", "更换临时密码", lambda: self.worker.call(self.node.rotate))
-        self.set_password(self.password)
         self.tiles = []
         for title, field, copy, extras in [
             ("设备码", self.code_text, lambda: self.copy(self.code), []),
@@ -302,14 +337,19 @@ class Main(QMainWindow):
             row.setSpacing(2)
             text = QVBoxLayout()
             text.setSpacing(1)
-            text.addWidget(label(title, 13, MUTED))
+            caption = label(title, 13, MUTED)
+            text.addWidget(caption)
             field.setStyleSheet(field.styleSheet() + "font-family:Consolas;")
             text.addWidget(field)
             row.addLayout(text)
             row.addStretch()
             for item in extras:
                 row.addWidget(item)
-            row.addWidget(tool("copy", "复制" + title, copy))
+            copy_button = tool("copy", "复制" + title, copy)
+            row.addWidget(copy_button)
+            if field is self.password_text:
+                self.password_caption, self.password_copy = caption, copy_button
+                self.set_password(self.password)
             layout.addWidget(tile)
             self.tiles.append(tile)
             layout.addSpacing(13)
@@ -349,12 +389,12 @@ class Main(QMainWindow):
         layout.addSpacing(14)
         self.target = edit("请输入 9 位设备码")
         self.target.setValidator(QRegularExpressionValidator(QRegularExpression("[0-9 -]{0,15}")))
-        self.secret = edit("请输入临时密码")
+        self.secret = edit("请输入临时密码或自定义密码")
         self.secret.setEchoMode(QLineEdit.Password)
         self.secret.setClearButtonEnabled(False)
         self.reveal = self.secret.addAction(icon("hidden"), QLineEdit.TrailingPosition)
         self.reveal.triggered.connect(self.reveal_secret)
-        for text, field in [("对方设备码", self.target), ("临时密码", self.secret)]:
+        for text, field in [("对方设备码", self.target), ("连接密码", self.secret)]:
             layout.addWidget(label(text, 14, bold=True))
             layout.addSpacing(8)
             layout.addWidget(field)
@@ -390,6 +430,12 @@ class Main(QMainWindow):
         self.toggle_mask()
 
     def toggle_mask(self):
+        self.password_caption.setText("自定义密码" if self.fixed else "临时密码")
+        for widget in (self.mask, self.refresh, self.password_copy):
+            widget.setVisible(not self.fixed)
+        if self.fixed:
+            self.password_text.setText("••••••••••••")
+            return
         hidden = self.mask.isChecked()
         self.mask.setIcon(icon("hidden" if hidden else "eye"))
         self.password_text.setText("••••• •••••" if hidden else self.password[:5]+" "+self.password[5:])
@@ -400,11 +446,22 @@ class Main(QMainWindow):
         self.reveal.setIcon(icon("eye" if hidden else "hidden"))
 
     def message(self, text=""):
-        self.note.setText(text or "只向可信任的人分享临时密码，连接结束后密码自动更换。")
+        default = ("已启用自定义密码，每次连接仍需本机确认。" if self.fixed else
+                   "只向可信任的人分享临时密码，连接结束后密码自动更换。")
+        self.note.setText(text or default)
 
     def open_settings(self):
         dlg = Settings(self)
         if dlg.exec_() == QDialog.Accepted and not self.busy:
+            try:
+                store_password(self.settings, dlg.fixed)
+            except OSError:
+                self.message("密码保存失败，设置未应用")
+                dlg.deleteLater()
+                return
+            self.fixed = dlg.fixed
+            self.toggle_mask()
+            self.message()
             self.relay = dlg.relay.text().strip() if dlg.use_relay.isChecked() else ""
             self.direct = dlg.direct.text().strip()
             self.settings.setValue("relay", self.relay)
@@ -416,8 +473,7 @@ class Main(QMainWindow):
         enabled = self.enabled.isChecked()
         self.settings.setValue("enabled", enabled)
         self.route.setText("自建中继" if self.relay else ("指定 IP 直连" if self.direct else "局域网直连"))
-        self.worker.call(self.node.configure, enabled, self.relay, self.direct)
-        self.worker.call(self.node.rotate)
+        self.worker.call(self.node.configure, enabled, self.relay, self.direct, self.fixed)
         self.finder.setVisible(not self.relay and not self.direct)
         self.search_lan(True)
 
@@ -426,12 +482,12 @@ class Main(QMainWindow):
             self.stop()
             return
         code = re.sub("[ -]", "", self.target.text())
-        password = re.sub("[ -]", "", self.secret.text().upper())
+        password = connection_password(self.secret.text())
         if len(code) != 9 or code == self.code:
             self.message("请填写另一台电脑的 9 位设备码")
             self.target.setFocus()
-        elif len(password) != 10 or any(ch not in ALPHABET for ch in password):
-            self.message("请输入对方显示的 10 位临时密码")
+        elif not password:
+            self.message("请输入 10 位临时密码或 12–64 位自定义密码")
             self.secret.setFocus()
         else:
             self.worker.call(self.node.connect, code, password)
@@ -509,6 +565,13 @@ class Main(QMainWindow):
                                  lambda k, d: self.worker.call(self.node.enqueue, token, k, d), self.stop)
             self.hide()
             self.viewer.show()
+        elif kind == "display":
+            if self.viewer:
+                self.viewer.display_info(*data)
+            elif self.sharing:
+                count, index, fps = data
+                self.sharing.display.setText(f"屏幕 {index+1}/{count} · {fps} FPS")
+                self.sharing.adjustSize()
         elif kind == "latency":
             window = self.viewer or self.sharing
             if window:

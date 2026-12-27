@@ -125,7 +125,7 @@ class Viewer(QWidget):
         layout.setSpacing(0)
         bar = QHBoxLayout()
         bar.setContentsMargins(16, 10, 12, 10)
-        bar.setSpacing(15)
+        bar.setSpacing(9)
         bar.addWidget(label(code, 16, bold=True))
         bar.addWidget(label("远程控制" if mode == "control" else "仅观看", 13, MUTED))
         self.stats = label("", 13, MUTED)
@@ -133,6 +133,20 @@ class Viewer(QWidget):
         self.latency = LatencyLabel()
         bar.addWidget(self.latency)
         bar.addStretch()
+        self.pending = None
+        self.current_monitor = 0
+        self.monitors = QComboBox()
+        self.monitors.setFixedSize(104, 32)
+        self.monitors.activated[int].connect(self.switch_monitor)
+        self.monitors.hide()
+        bar.addWidget(self.monitors)
+        self.rate = QComboBox()
+        self.rate.addItems(["15 FPS", "30 FPS", "60 FPS"])
+        self.rate.setFixedSize(94, 32)
+        self.rate.setEnabled(False)
+        self.rate.setToolTip("需被控电脑使用 1.5 或更高版本")
+        self.rate.activated[int].connect(self.change_rate)
+        bar.addWidget(self.rate)
         quality = QComboBox()
         quality.addItems(["流畅", "均衡", "高清"])
         quality.setCurrentIndex(1)
@@ -153,6 +167,35 @@ class Viewer(QWidget):
         self.send(b"Q", bytes([index]))
         self.screen.setFocus()
 
+    def display_info(self, count, monitor, fps):
+        if self.monitors.count() != count:
+            self.monitors.clear()
+            self.monitors.addItems(["主屏 1"] + [f"屏幕 {i+1}" for i in range(1, count)])
+        self.monitors.setVisible(count > 1)
+        if self.pending in (None, monitor):
+            self.pending = None
+            self.current_monitor = monitor
+            self.monitors.setCurrentIndex(monitor)
+            self.monitors.setEnabled(True)
+        self.rate.setEnabled(True)
+        self.rate.setToolTip("目标帧率，实际值受网络和硬件影响")
+        self.rate.setCurrentIndex((15, 30, 60).index(fps))
+
+    def change_rate(self, index):
+        self.send(b"P", bytes([(15, 30, 60)[index]]))
+        self.screen.setFocus()
+
+    def switch_monitor(self, index):
+        if index == self.current_monitor:
+            return
+        self.screen.event_input(RELEASE)
+        self.screen.frame = None
+        self.screen.update()
+        self.pending = index
+        self.monitors.setEnabled(False)
+        self.send(b"M", bytes([index]))
+        self.screen.setFocus()
+
     def toggle(self):
         if self.isFullScreen():
             self.showNormal()
@@ -163,6 +206,9 @@ class Viewer(QWidget):
         self.screen.setFocus()
 
     def show_frame(self, data):
+        if self.pending is not None:
+            self.send(b"A", b"L")
+            return
         if not self.screen.load(data):
             self.stop()
             return

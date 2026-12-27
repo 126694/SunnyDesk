@@ -40,6 +40,12 @@ final class DesktopView extends View {
         invalidate();
     }
 
+    void clearFrame() {
+        cancelTouch();
+        frame=null;
+        fit();
+    }
+
     void fit() {
         zoom=1;
         offsetX=offsetY=0;

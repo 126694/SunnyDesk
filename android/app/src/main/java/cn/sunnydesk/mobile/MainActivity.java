@@ -18,7 +18,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Locale;
 import static cn.sunnydesk.mobile.DeskClient.*;
 
 public final class MainActivity extends Activity {
@@ -27,7 +26,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private FrameLayout root;
     private EditText code,secret,address;
-    private TextView status,connect,show,modeLabel,quality,hint;
+    private TextView status,connect,show,modeLabel,quality,rateButton,monitorButton,hint;
     private final TextView[] tabs=new TextView[3];
     private HorizontalScrollView choices;
     private LinearLayout devices;
@@ -210,8 +209,8 @@ public final class MainActivity extends Activity {
         if (sessions.isEmpty()) code.setText(prefs.getString("code",""));
         code.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         card.addView(field(code));
-        label(card,"临时密码");
-        secret=input("请输入 10 位临时密码",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD,18);
+        label(card,"连接密码");
+        secret=input("输入临时密码或自定义密码",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD,65);
         secret.setTypeface(Typeface.DEFAULT);
         secret.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         secret.setOnEditorActionListener((v,id,e)->{
@@ -326,15 +325,15 @@ public final class MainActivity extends Activity {
     private void begin() {
         if (pending!=null || active!=null || overview || !foreground) return;
         String id=code.getText().toString().replaceAll("[ -]","");
-        String pw=secret.getText().toString().toUpperCase(Locale.ROOT).replaceAll("[ -]","");
+        String pw=DeskClient.connectionPassword(secret.getText().toString());
         String addr=address.getText().toString().trim();
         if (!id.matches("[1-9][0-9]{8}")) { busy(false,"请填写电脑端的 9 位设备码"); return; }
         for (Session s:sessions) if (s.id.equals(id)) {
             busy(false,"这台电脑已连接，请从设备总览中选择");
             return;
         }
-        if (!pw.matches("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{10}")) {
-            busy(false,"请填写电脑端的 10 位临时密码"); return;
+        if (pw.isEmpty()) {
+            busy(false,"请输入 10 位临时密码或 12–64 位自定义密码"); return;
         }
         try { if (route!=AUTO) DeskClient.endpoint(addr,route); }
         catch (IOException e) { busy(false,e.getMessage()); return; }
@@ -354,6 +353,7 @@ public final class MainActivity extends Activity {
         final DeskClient owner;
         boolean control,closed;
         int qualityLevel=level,ms=-1;
+        int monitors,monitor,pendingMonitor=-1,rate=30;
         Bitmap image;
         int cursorX,cursorY;
         ImageView preview;
@@ -379,6 +379,14 @@ public final class MainActivity extends Activity {
                 control=allowed;
                 sessions.add(this);
                 remote(this);
+            });
+        }
+        public void display(int count,int index,int fps) {
+            post(()->{
+                monitors=count;
+                monitor=index;
+                if (pendingMonitor==index) pendingMonitor=-1;
+                if (active==this) updateTools(this);
             });
         }
         public void latency(int value) {
@@ -417,6 +425,7 @@ public final class MainActivity extends Activity {
             if (bmp==null) throw new IOException();
             int x=((data[0]&255)<<8)|(data[1]&255),y=((data[2]&255)<<8)|(data[3]&255);
             post(()->{
+                if (pendingMonitor>=0) { owner.acknowledge(); return; }
                 image=bmp;
                 cursorX=x;
                 cursorY=y;
@@ -466,6 +475,7 @@ public final class MainActivity extends Activity {
         if (active!=null) {
             active.focused=false;
             active.owner.quality(0);
+            active.owner.rate(15);
             active=null;
         }
         if (overview) for (Session s:sessions) {
@@ -476,7 +486,7 @@ public final class MainActivity extends Activity {
         lastBack=0;
         desktop=null;
         deviceTabs=null;
-        toolbar=footer=exitFull=hint=quality=latency=fullLatency=null;
+        toolbar=footer=exitFull=hint=quality=monitorButton=rateButton=latency=fullLatency=null;
         secret.setText("");
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
         root.removeAllViews();
@@ -523,7 +533,7 @@ public final class MainActivity extends Activity {
     private void confirmDisconnectAll() {
         dialog=new AlertDialog.Builder(this)
                 .setTitle("断开全部 "+sessions.size()+" 台电脑？")
-                .setMessage("重新连接时需要输入新的临时密码，并由每台电脑确认。")
+                .setMessage("重新连接时需要输入连接密码，并由每台电脑确认。")
                 .setNegativeButton("取消",null)
                 .setPositiveButton("全部断开",(d,which)->disconnectAll("已断开全部连接"))
                 .show();
@@ -670,6 +680,23 @@ public final class MainActivity extends Activity {
             client.quality(level);
         });
         row.addView(quality,WRAP,dp(42));
+        rateButton=action("",WHITE,0xff263958,13,()->{
+            s.rate=s.rate==15?30:s.rate==30?60:15;
+            client.rate(s.rate);
+            updateTools(s);
+        });
+        row.addView(rateButton,WRAP,dp(42));
+        monitorButton=action("",WHITE,0xff263958,13,()->{
+            if (s.pendingMonitor>=0 || s.monitors<2) return;
+            releaseInput();
+            desktop.clearFrame();
+            s.image=null;
+            s.pendingMonitor=(s.monitor+1)%s.monitors;
+            client.monitor(s.pendingMonitor);
+            updateTools(s);
+        });
+        row.addView(monitorButton,WRAP,dp(42));
+        updateTools(s);
         if (control) {
             tool(row,"键盘",()->keyboard(s));
             tool(row,"↑ 滚轮",()->client.event(WHEEL,32768+240,0));
@@ -697,6 +724,15 @@ public final class MainActivity extends Activity {
         root.addView(fullLatency,badge);
         displayLatency(s);
         client.quality(s.qualityLevel);
+        client.rate(s.rate);
+    }
+
+    private void updateTools(Session s) {
+        rateButton.setVisibility(s.monitors>0?View.VISIBLE:View.GONE);
+        rateButton.setText(s.rate+" FPS");
+        monitorButton.setVisibility(s.monitors>1?View.VISIBLE:View.GONE);
+        monitorButton.setEnabled(s.pendingMonitor<0);
+        monitorButton.setText(s.pendingMonitor>=0?"切换中…":"切屏 "+(s.monitor+1)+"/"+s.monitors);
     }
 
     private void displayLatency(Session s) {

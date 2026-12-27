@@ -25,6 +25,17 @@ class Pattern:
         pass
 
 
+class DualPattern(Pattern):
+    # A smaller, vertical secondary monitor above and left of the primary.
+    displays = [dict(left=0, top=0, width=1920, height=1080),
+                dict(left=-1080, top=-500, width=1080, height=1920)]
+    virtual = dict(left=-1080, top=-500, width=3000, height=1920)
+
+    def grab(self, quality, index=0):
+        frame = super().grab(quality)
+        return bytes([index]) + frame[1:]
+
+
 async def until(check, duration=5):
     async with asyncio.timeout(duration):
         while not check():
@@ -191,6 +202,60 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 201, 302))
             await until(lambda: len(self.sent) == 1)
             self.assertEqual(self.sent[0].data.mouse.dx, 201)
+
+    async def test_switch_and_rate(self):
+        self.host.capture = DualPattern
+        await self.start()
+        await self.approved("control")
+        def request(kind, *values):
+            self.viewer.enqueue(self.viewer.token, kind, bytes(values))
+        acknowledged = 0
+        def acknowledge():
+            nonlocal acknowledged
+            frames = sum(k == "frame" for k, _ in self.viewer_events)
+            while acknowledged < frames:
+                request(b"A")
+                acknowledged += 1
+        async def wait_display(index, rate):
+            async with asyncio.timeout(4):
+                while ("display", bytes([2, index, rate])) not in self.viewer_events:
+                    acknowledge()
+                    await asyncio.sleep(.01)
+        await wait_display(0, 30)
+        request(b"M", 8)
+        request(b"P", 45)
+        request(b"P", 60)
+        request(b"M", 1)
+        self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 123, 987))
+        await wait_display(1, 60)
+        await until(lambda: any(k == "frame" and v[1][0] == 1 for k, v in self.viewer_events))
+        self.assertFalse(self.sent)
+        acknowledge()
+        self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 0, 0))
+        self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 65535, 65535))
+        await until(lambda: len(self.sent) == 2)
+        for event, x, y in zip(self.sent, [0, 1079], [0, 1919]):
+            mouse = event.data.mouse
+            self.assertEqual(mouse.flags, 0xc001)
+            self.assertEqual((mouse.dx * 3000 // 65536, mouse.dy * 1920 // 65536), (x, y))
+        request(b"P", 15)
+        request(b"M", 0)
+        await wait_display(0, 15)
+
+    async def test_custom_password_persists_and_can_be_disabled(self):
+        fixed = "Pair-My-PC!2026"
+        self.host.configure(True, custom_password=fixed)
+        await until(lambda: any(k == "status" and v.endswith("已就绪") for k, v in self.host_events))
+        self.dial(fixed.lower())
+        await until(lambda: not self.viewer.session and not self.host.session)
+        self.assertFalse(self.host.offer)
+        await self.approved("view")
+        self.viewer.stop()
+        await until(lambda: not self.viewer.session and not self.host.session)
+        self.assertEqual(self.host.password, fixed)
+        self.host.configure(False, custom_password="")
+        self.assertNotEqual(self.host.password, fixed)
+        self.assertEqual(len(self.host.password), 10)
 
     async def test_desktop_in_memory(self):
         self.assertEqual(ctypes.sizeof(Input), 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)

@@ -15,6 +15,7 @@ final class DeskClient implements Runnable, Closeable {
         void status(String text);
         void connected(boolean control);
         void latency(int milliseconds);
+        void display(int count,int monitor,int fps);
         void frame(byte[] frame) throws IOException;
         void ended(String reason);
     }
@@ -48,6 +49,13 @@ final class DeskClient implements Runnable, Closeable {
         this.route=route;
         this.address=address;
         this.listener=listener;
+    }
+
+    static String connectionPassword(String input) {
+        if (input.matches("[!-~]{12,64}")) return input;
+        if (input.matches("[2-9A-HJ-NP-Za-hj-np-z]{5}[ -]?[2-9A-HJ-NP-Za-hj-np-z]{5}"))
+            return input.toUpperCase(Locale.ROOT).replaceAll("[ -]","");
+        return "";
     }
 
     static InetSocketAddress endpoint(String text, int route) throws IOException {
@@ -103,8 +111,8 @@ final class DeskClient implements Runnable, Closeable {
         error="无法连接，请检查网络设置";
         try {
             open();
-            error="验证失败，请核对电脑设备码和最新临时密码";
-            listener.status("正在验证临时密码…");
+            error="验证失败，请核对电脑设备码和连接密码";
+            listener.status("正在验证连接密码…");
             TlsClientProtocol tls=Pairing.connect(tcp,code,password);
             Arrays.fill(password,(byte)0);
             OutputStream out=tls.getOutputStream();
@@ -122,9 +130,16 @@ final class DeskClient implements Runnable, Closeable {
             error="电脑已断开连接或网络中断";
             writer=new Thread(()->writeLoop(out),"SunnyDesk-send");
             writer.start();
+            send(packet('D'));
             listener.connected(control);
             while (!closed.get()) {
                 int tag=in.readUnsignedByte(), size=in.readInt();
+                if (tag=='D' && size==3) {
+                    int count=in.readUnsignedByte(), index=in.readUnsignedByte(), fps=in.readUnsignedByte();
+                    if (index>=count || (fps!=15 && fps!=30 && fps!=60)) throw new IOException("Invalid display");
+                    listener.display(count,index,fps);
+                    continue;
+                }
                 if (tag=='L' && size==4) {
                     int ms=in.readInt();
                     if (ms<0) throw new IOException("Invalid latency");
@@ -162,6 +177,8 @@ final class DeskClient implements Runnable, Closeable {
 
     // Ask for latency updates in the ACK payload. Older hosts ignore the payload.
     void acknowledge() { send(packet('A',(byte)'L')); }
+    void rate(int fps) { if (fps==15 || fps==30 || fps==60) send(packet('P',(byte)fps)); }
+    void monitor(int index) { if (index>=0 && index<255) send(packet('M',(byte)index)); }
     void quality(int q) { if (q>=0 && q<3) send(packet('Q',(byte)q)); }
 
     void event(int kind,int a,int b) {

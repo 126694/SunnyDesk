@@ -9,10 +9,10 @@ sys.path.insert(0, str(root))
 from session import Node
 from relay import Relay
 from desktop import Controls
-from test_sessions import Pattern, until
+from test_sessions import Pattern, DualPattern, until
 import transport
 
-async def check(mode, use_relay=False, wrong=False, discovery=False):
+async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False):
     sent, events, samples = [], [], []
     def notify(kind, data):
         events.append(kind)
@@ -20,7 +20,9 @@ async def check(mode, use_relay=False, wrong=False, discovery=False):
             samples.append(data)
         if kind == 'offer':
             node.decide(data[0], mode)
-    node = Node('135790246',notify,Pattern,lambda:Controls(sent.append))
+    node = Node('135790246',notify,DualPattern if dual else Pattern,lambda:Controls(sent.append))
+    if dual:
+        node.configure(False, custom_password="Desk-MixedCase!4")
     if use_relay:
         server = await asyncio.start_server(Relay().handle,'127.0.0.1',0)
         dest = '127.0.0.1:' + str(server.sockets[0].getsockname()[1])
@@ -47,6 +49,9 @@ async def check(mode, use_relay=False, wrong=False, discovery=False):
     assert (b'OK' in out)==(bool(mode) and not wrong)
     assert ('offer' in events)==(not wrong)
     if mode and not wrong:
+        assert b'DISPLAY=' in out
+        if dual:
+            assert b'DISPLAY=2,1,60' in out
         assert samples and f'LATENCY={samples[0]}'.encode() in out
     else:
         assert not samples
@@ -63,5 +68,6 @@ async def main():
     await check(None)
     await check('control',wrong=True)
     await check('view',discovery=True)
+    await check('view',use_relay=True,dual=True)
 
 asyncio.run(main())

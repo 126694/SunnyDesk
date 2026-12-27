@@ -14,3 +14,6 @@ pyqt5-sip==12.20.2
 pywin32-ctypes==0.2.3
 setuptools==84.2.1
 spake2==0.9
+comtypes==1.5.1
+dxcam==0.3.0
+numpy==2.5.5
