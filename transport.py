@@ -206,7 +206,7 @@ async def discover(code, broadcasts):
     raise Notice("未发现设备，请检查设备码、局域网或在设置中指定对方 IP")
 
 
-async def secure(sock, code, password, host):
+async def secure(sock, code, password, host, first=b"", pairing=False):
     """Use the SPAKE2 result as an external TLS 1.3 PSK for this session only."""
     loop = asyncio.get_running_loop()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -215,11 +215,13 @@ async def secure(sock, code, password, host):
     ours = exchange.start()
     await loop.sock_sendall(sock, ours)
     try:
-        key = exchange.finish(await exact(sock, len(ours)))
+        key = exchange.finish(first + await exact(sock, len(ours) - len(first)))
     except (ValueError, AssertionError, ArithmeticError) as exc:
         raise Notice("身份验证未通过") from exc
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if host else ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if pairing:
+        context.set_alpn_protocols(["sunnydesk/1.6"])
     label = "SunnyDesk1"
     if host:
         context.num_tickets = 0

@@ -58,7 +58,21 @@ public class Peer implements DeskClient.Listener {
                 System.out.println("FOUND");
             }
         }
-        p.client=new DeskClient(args[0],password,Integer.parseInt(args[1]),args[2],p);
+        DeskClient.Trust store=new DeskClient.Trust() {
+            String saved;
+            public String identity() { return "A123456789"; }
+            public String load(String code) { return saved; }
+            public void save(String code,String credential) { saved=credential; }
+        };
+        p.client=new DeskClient(args[0],password,Integer.parseInt(args[1]),args[2],p,null,null,store);
         p.client.run();
+        if (args.length>3) {
+            if (store.load(args[0])==null) throw new AssertionError("No pairing");
+            Thread.sleep(300);
+            Peer next=new Peer();
+            next.client=new DeskClient(args[0],"",Integer.parseInt(args[1]),args[2],next,null,null,store);
+            next.client.run();
+            if (next.frames<5) throw new AssertionError("Reconnection failed");
+        }
     }
 }

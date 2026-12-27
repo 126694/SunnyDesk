@@ -3,24 +3,29 @@ import asyncio
 import os
 import pathlib
 import sys
+import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root))
 from session import Node
 from relay import Relay
 from desktop import Controls
+from devices import Devices
 from test_sessions import Pattern, DualPattern, until
 import transport
 
-async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False):
+async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False, pair=False):
+    temp = tempfile.TemporaryDirectory()
     sent, events, samples = [], [], []
     def notify(kind, data):
         events.append(kind)
         if kind == 'latency':
             samples.append(data)
         if kind == 'offer':
-            node.decide(data[0], mode)
+            node.decide(data[0], mode, pair)
     node = Node('135790246',notify,DualPattern if dual else Pattern,lambda:Controls(sent.append))
+    if pair:
+        node.devices = Devices(node.code, temp.name + '/test.ini')
     if dual:
         node.configure(False, custom_password="Desk-MixedCase!4")
     if use_relay:
@@ -35,7 +40,7 @@ async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False)
     cp = os.pathsep.join(['build/mobile/test','build/mobile/*'])
     process = await asyncio.create_subprocess_exec(
         'java','-Dfile.encoding=UTF-8','-cp',cp,'cn.sunnydesk.mobile.Peer',
-        node.code,'2' if use_relay else ('0' if discovery else '1'),dest,
+        node.code,'2' if use_relay else ('0' if discovery else '1'),dest, *(['pair'] if pair else []),
         stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE)
     pw = "WRONGWRONG" if wrong else node.password
     out,_=await asyncio.wait_for(process.communicate((pw+'\n').encode()),16)
@@ -48,6 +53,10 @@ async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False)
     assert process.returncode==0
     assert (b'OK' in out)==(bool(mode) and not wrong)
     assert ('offer' in events)==(not wrong)
+    if pair:
+        assert events.count('offer') == 1 and events.count('hosting') == 2
+        assert node.devices.grants()[0][1] == 'A123456789'
+    temp.cleanup()
     if mode and not wrong:
         assert b'DISPLAY=' in out
         if dual:
@@ -69,5 +78,6 @@ async def main():
     await check('control',wrong=True)
     await check('view',discovery=True)
     await check('view',use_relay=True,dual=True)
+    await check('view',pair=True)
 
 asyncio.run(main())

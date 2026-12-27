@@ -3,6 +3,7 @@ import asyncio
 import ctypes
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import re
 import secrets
 import socket
 import time
@@ -13,8 +14,9 @@ from transport import Notice, receive, send
 
 
 class Node:
-    def __init__(self, code, notify, capture=Capture, controls=Controls):
+    def __init__(self, code, notify, capture=Capture, controls=Controls, devices=None):
         self.code = code
+        self.devices = devices
         self.notify = notify
         self.capture = capture
         self.controls = controls
@@ -62,9 +64,9 @@ class Node:
             # Schedule after the task has entered its cleanup block.
             asyncio.get_running_loop().call_soon(self.session.cancel)
 
-    def decide(self, token, mode):
+    def decide(self, token, mode, always=False):
         if token == self.token and self.offer and not self.offer.done():
-            self.offer.set_result(mode)
+            self.offer.set_result((mode, always))
 
     def enqueue(self, token, kind, data=b""):
         if not self.queue or self.token != token:
@@ -134,11 +136,11 @@ class Node:
         self.session = asyncio.create_task(self.run(True, self.code, self.password, peer, sock))
         return self.session
 
-    def connect(self, code, password, broadcasts=None):
+    def connect(self, code, password, broadcasts=None, route=None):
         if self.session:
             self.notify("message", "已有连接正在进行")
             return
-        self.session = asyncio.create_task(self.run(False, code, password, broadcasts))
+        self.session = asyncio.create_task(self.run(False, code, password, broadcasts, route=route))
 
     def browse(self, broadcasts=None):
         if self.session or self.relay or self.direct:
@@ -158,69 +160,135 @@ class Node:
 
         self.browse_task = asyncio.create_task(search())
 
-    async def locate(self, code, broadcasts):
-        if self.relay:
-            return await net.rendezvous(net.address(self.relay), code)
-        if not self.direct and code in self.nearby and time.monotonic() < self.nearby_until:
+    async def locate(self, code, broadcasts, relay, direct):
+        if relay:
+            return await net.rendezvous(net.address(relay), code)
+        if not direct and code in self.nearby and time.monotonic() < self.nearby_until:
             try:
                 return await net.dial(self.nearby[code])
             except OSError:
                 self.nearby.pop(code, None)
-        endpoint = (net.address(self.direct, net.LAN_PORT) if self.direct
+        endpoint = (net.address(direct, net.LAN_PORT) if direct
                     else await net.discover(code, broadcasts))
         return await net.dial(endpoint)
 
-    async def run(self, host, code, password, peer, sock=None):
+    async def ask(self, reader, token, peer, device, pin):
+        self.offer = asyncio.get_running_loop().create_future()
+        self.notify("offer", (token, peer, device, pin))
+        lost = asyncio.create_task(reader.read(1))
+        try:
+            await asyncio.wait([lost, self.offer], timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            if lost.done():
+                raise Notice("对方已取消连接")
+            return self.offer.result() if self.offer.done() else (None, False)
+        finally:
+            lost.cancel()
+            await asyncio.gather(lost, return_exceptions=True)
+            self.offer = None
+
+    async def authorize(self, reader, writer, peer, token, pairing, handle, grant):
+        if grant:
+            # A local revocation during authentication must also stop this request.
+            if not self.enabled or self.devices.incoming(handle) != grant:
+                raise Notice("设备授权已撤销")
+            await send(writer, b"W")
+            return grant["mode"], handle, grant["device"]
+        pin = f"{secrets.randbelow(1000000):06d}" if pairing else ""
+        await send(writer, b"W", pin.encode())
+        device = ""
+        if pairing:
+            kind, identity = await receive(reader, 10, timeout=8)
+            if kind != b"J" or not re.fullmatch(rb"[WA][1-9][0-9]{8}", identity):
+                raise Notice("设备信息无效")
+            device = identity.decode()
+        mode, always = await self.ask(reader, token, peer, device, pin)
+        if mode not in ("view", "control"):
+            await send(writer, b"N")
+            raise Notice("已拒绝或请求超时")
+        if pairing and always:
+            # Only the public lookup handle is sent outside TLS on a later connection.
+            credential = secrets.token_hex(48)
+            await send(writer, b"T", credential.encode())
+            if await receive(reader, 0, timeout=8) != (b"S", b""):
+                raise Notice("对方未能保存授权，请重新连接")
+            self.devices.grant(credential, device, mode)
+            handle = credential[:32]
+        return mode, handle, device
+
+    async def request(self, reader, writer, code, pairing, trusted):
+        await send(writer, b"R")
+        kind, pin = await receive(reader, 6, timeout=10)
+        if kind != b"W" or (pin and (not pairing or trusted or not re.fullmatch(rb"[0-9]{6}", pin))):
+            raise Notice("密码验证失败")
+        if pin:
+            await send(writer, b"J", b"W" + self.code.encode())
+        self.notify("waiting", pin.decode())
+        response, permission = await receive(reader, 96, timeout=38)
+        if response == b"T" and pin and re.fullmatch(rb"[a-f0-9]{96}", permission):
+            try:
+                self.devices.save("out/" + code, {"credential": permission.decode()})
+            except OSError as exc:
+                raise Notice("本机无法保存设备凭据，请检查用户设置") from exc
+            await send(writer, b"S")
+            response, permission = await receive(reader, 7, timeout=10)
+        if response == b"N":
+            raise Notice("对方拒绝了请求或确认超时")
+        if response != b"Y" or permission not in (b"view", b"control"):
+            raise Notice("对方响应异常")
+        return permission.decode("ascii")
+
+    async def run(self, host, code, password, peer, sock=None, route=None):
         writer = None
         token = self.token = secrets.token_hex(8)
         shown, authenticated = not host, False
         reason = "连接已结束"
+        handle, grant, first = "", None, b""
+        relay, direct = route or (self.relay, self.direct)
         try:
             if not host:
                 self.notify("dialing", code)
-                sock = await self.locate(code, peer)
+                sock = await self.locate(code, peer, relay, direct)
             async with asyncio.timeout(10):
-                reader, writer = await net.secure(sock, code, password, host)
                 if host:
-                    if await receive(reader, 8) != (b"R", b""):
+                    first = await net.exact(sock, 1)
+                    if first == b"T":
+                        first = b""
+                        identifier = await net.exact(sock, 32)
+                        if self.devices and re.fullmatch(rb"[a-f0-9]{32}", identifier):
+                            handle = identifier.decode()
+                            grant = self.devices.incoming(handle)
+                        if not grant:
+                            raise Notice("设备授权不存在或已撤销")
+                        password = "trusted/" + grant["secret"]
+                    elif first != b"A":
                         raise Notice("请求无效")
-                else:
-                    await send(writer, b"R")
-                    if await receive(reader, 8) != (b"W", b""):
-                        raise Notice("密码验证失败")
+                elif password is None:
+                    saved = self.devices.credential(code) if self.devices else ""
+                    if not saved:
+                        raise Notice("请填写密码重新授权")
+                    handle = saved[:32]
+                    password = "trusted/" + saved[32:]
+                    await asyncio.get_running_loop().sock_sendall(sock, b"T" + handle.encode())
+                reader, writer = await net.secure(sock, code, password, host, first, self.devices is not None)
+                pairing = writer.get_extra_info("ssl_object").selected_alpn_protocol() == "sunnydesk/1.6"
+                if host and await receive(reader, 8) != (b"R", b""):
+                    raise Notice("请求无效")
             authenticated = True
             if host:
                 self.verifying = False
                 self.failures.clear()
                 shown = True
-                await send(writer, b"W")
-                self.offer = asyncio.get_running_loop().create_future()
-                self.notify("offer", (token, peer))
-                lost = asyncio.create_task(reader.read(1))
-                try:
-                    await asyncio.wait([lost, self.offer], timeout=30,
-                                       return_when=asyncio.FIRST_COMPLETED)
-                    if lost.done():
-                        return
-                    mode = self.offer.result() if self.offer.done() else None
-                finally:
-                    lost.cancel()
-                    await asyncio.gather(lost, return_exceptions=True)
-                    self.offer = None
-                if mode not in ("view", "control"):
-                    await send(writer, b"N")
-                    raise Notice("已拒绝或请求超时")
-                self.notify("hosting", (peer, mode))
+                mode, handle, device = await self.authorize(reader, writer, peer, token, pairing, handle, grant)
+                self.notify("hosting", (peer, mode, handle, device))
                 await send(writer, b"Y", mode.encode())
                 await self.share(reader, writer, mode)
             else:
-                self.notify("waiting", code)
-                response, permission = await receive(reader, 8, timeout=38)
-                if response == b"N":
-                    raise Notice("对方拒绝了请求或确认超时")
-                if response != b"Y" or permission not in (b"view", b"control"):
-                    raise Notice("对方响应异常")
-                mode = permission.decode("ascii")
+                mode = await self.request(reader, writer, code, pairing, bool(handle))
+                if self.devices:
+                    try:
+                        self.devices.remember(code, relay, direct)
+                    except OSError:
+                        self.notify("message", "本机无法保存最近连接")
                 self.queue = asyncio.Queue(256)
                 self.notify("viewing", (token, code, mode))
                 await self.view(reader, writer)
@@ -233,6 +301,8 @@ class Node:
         except (OSError, asyncio.IncompleteReadError):
             if not sock:
                 reason = "无法连接，请检查地址、端口或防火墙"
+            elif not authenticated and handle and not host:
+                reason = "设备授权不可用，请输入密码重新连接"
             elif not authenticated:
                 reason = "请检查设备码和密码，或稍后重试"
             else:
@@ -250,7 +320,7 @@ class Node:
                 self.failures.append(time.monotonic())
                 if len(self.failures) == 5:
                     self.notify("message", "多次验证失败，已临时限制接入")
-            if host and authenticated:
+            if host and authenticated and not grant:
                 self.rotate()
             if shown:
                 self.notify("done", reason)

@@ -4,7 +4,7 @@ from unittest.mock import patch
 from PyQt5.QtCore import QPoint, Qt, QSettings, QTemporaryDir
 from PyQt5.QtGui import QImage
 
-from app import application, Main, Viewer, Offer, Sharing, Settings
+from app import application, Main, Viewer, Offer, Sharing, Settings, DeviceManager
 from passwords import store_password, load_password, connection_password
 from desktop import MOVE, EVENT
 from test_sessions import Pattern
@@ -69,6 +69,41 @@ class Interface(unittest.TestCase):
         self.assertTrue(dialog.result())
         store_password(settings, "")
         self.assertFalse(load_password(settings))
+
+    def test_recent_visit_and_authorizations(self):
+        temp = QTemporaryDir()
+        settings = QSettings(temp.filePath("client.ini"), QSettings.IniFormat)
+        settings.setValue("code", "123456789")
+        settings.setValue("enabled", False)
+        with patch("app.Worker.call"):
+            window = Main(settings)
+            window.search_timer.stop()
+        self.addCleanup(window.worker.close)
+        self.addCleanup(window.deleteLater)
+        code = "987654321"
+        window.devices.remember(code, "", "192.168.0.42")
+        with patch.object(DeviceManager, "exec_", DeviceManager.visit), patch.object(window.worker, "call") as start:
+            window.manage(False)
+            self.assertEqual(window.target.text(), "987 654 321")
+            start.assert_not_called()
+            window.devices.save("out/" + code, {"credential": "a"*96})
+            window.manage(False)
+            start.assert_called_once_with(window.node.connect, code, None, None, ("", "192.168.0.42"))
+        self.assertEqual(window.direct, "")
+        recent = DeviceManager(window)
+        recent.remove_item()
+        self.assertFalse(window.devices.credential(code))
+        self.assertFalse(window.devices.recent())
+        window.devices.grant("e"*96, "A"+code, "control")
+        window.devices.grant("f"*96, "A"+code, "view")
+        self.assertFalse(window.devices.incoming("e"*32))
+        grants = DeviceManager(window, True)
+        self.assertEqual(grants.list.count(), 1)
+        grants.remove_item()
+        self.assertFalse(window.devices.grants())
+        offer = Offer(window, "127.0.0.1", lambda _: None, "W"+code, "123456")
+        self.assertFalse(offer.always.isChecked())
+        offer.close()
 
     def test_viewer_display_switch(self):
         out = []

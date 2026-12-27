@@ -11,7 +11,9 @@ from PyQt5.QtCore import (Qt, QObject, QSettings, QTimer, QSize, pyqtSignal,
                           QRegularExpression)
 from PyQt5.QtGui import QRegularExpressionValidator, QFont, QPalette, QColor
 from PyQt5.QtWidgets import (QApplication, QWidget, QFrame, QMainWindow, QDialog,
-                             QLineEdit, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QComboBox)
+                             QLineEdit, QHBoxLayout, QVBoxLayout, QLabel, QCheckBox, QComboBox,
+                             QTabBar, QListWidget)
+from devices import Devices
 from session import Node
 from transport import Notice, address, local_networks
 from passwords import connection_password, load_password, store_password, valid_custom
@@ -19,7 +21,7 @@ from viewer import Viewer
 from widgets import (BLUE, INK, MUTED, STYLE, Switch, DeviceArt, LatencyLabel, icon, label, button, tool)
 
 
-VERSION = "1.5"
+VERSION = "1.6"
 
 
 def grouped(code):
@@ -29,9 +31,9 @@ def grouped(code):
 class Worker(QObject):
     event = pyqtSignal(str, object)
 
-    def __init__(self, code):
+    def __init__(self, code, devices):
         super().__init__()
-        self.node = Node(code, self.event.emit)
+        self.node = Node(code, self.event.emit, devices=devices)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -94,7 +96,7 @@ class Settings(QDialog):
         ips.setTextInteractionFlags(Qt.TextSelectableByMouse)
         root.addWidget(ips)
         self.fixed = parent.fixed
-        self.custom = QCheckBox("本机使用自定义密码（每次接入仍需确认）")
+        self.custom = QCheckBox("本机使用自定义密码（已配对设备单独授权）")
         self.custom.setChecked(bool(self.fixed))
         root.addWidget(self.custom)
         root.addWidget(label("12–64 位可见英文字符、数字或符号，区分大小写，不含空格。", 12, MUTED))
@@ -144,8 +146,97 @@ class Settings(QDialog):
         self.accept()
 
 
+def device_label(identity):
+    return ("安卓" if identity.startswith("A") else "电脑") + "  " + grouped(identity[1:])
+
+
+class DeviceManager(QDialog):
+    def __init__(self, parent, incoming=False):
+        super().__init__(parent)
+        self.store = parent.devices
+        self.destination = None
+        self.setWindowTitle("设备管理")
+        self.resize(520, 390)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        self.tabs = QTabBar()
+        self.tabs.addTab("最近连接")
+        self.tabs.addTab("始终允许访问本机")
+        self.tabs.setCurrentIndex(int(incoming))
+        layout.addWidget(self.tabs)
+        self.info = label("", 13, MUTED)
+        self.info.setWordWrap(True)
+        layout.addWidget(self.info)
+        self.list = QListWidget()
+        self.list.setStyleSheet("QListWidget { background:white; border:1px solid #dee7f5; }"
+                                "QListWidget::item { padding:12px; }"
+                                "QListWidget::item:selected { background:#e5efff; color:#164ab6; }")
+        layout.addWidget(self.list)
+        row = QHBoxLayout()
+        self.remove = button("", self.remove_item)
+        self.remove.setAutoDefault(False)
+        row.addWidget(self.remove)
+        row.addStretch()
+        row.addWidget(button("关闭", self.reject))
+        self.connect_button = button("发起访问", self.visit, "blue")
+        self.connect_button.setDefault(not incoming)
+        row.addWidget(self.connect_button)
+        layout.addLayout(row)
+        self.tabs.currentChanged.connect(self.reload)
+        self.list.itemDoubleClicked.connect(self.visit)
+        self.reload()
+
+    def reload(self):
+        self.list.clear()
+        incoming = self.tabs.currentIndex() == 1
+        if incoming:
+            self.rows = self.store.grants()
+            for handle, device, mode, date in self.rows:
+                permission = "允许控制" if mode == "control" else "仅观看"
+                self.list.addItem(f"{device_label(device)}    ·    {permission}    ·    {date}")
+            self.info.setText("这些设备可按所列权限直接访问本机。撤销后需重新输入密码并由你确认。"
+                              if self.rows else "尚未授予任何设备长期访问权限。")
+        else:
+            self.rows = self.store.recent()
+            for record in self.rows:
+                code = record["code"]
+                route = "中继" if record["relay"] else "指定 IP" if record["direct"] else "局域网"
+                state = "已配对" if self.store.credential(code) else "需密码"
+                self.list.addItem(f"{grouped(code)}    ·    {state}    ·    {route}    ·    {record['date']}")
+                self.list.item(self.list.count()-1).setToolTip(record["relay"] or record["direct"] or "自动发现")
+            self.info.setText("双击使用上次的连接方式访问。移除记录也会删除本机保存的配对凭据。"
+                              if self.rows else "成功访问电脑后，设备码会自动出现在这里。")
+        self.remove.setText("撤销授权" if incoming else "移除记录")
+        self.remove.setEnabled(bool(self.rows))
+        self.connect_button.setDefault(not incoming)
+        self.connect_button.setVisible(not incoming)
+        self.connect_button.setEnabled(bool(self.rows))
+        if self.rows:
+            self.list.setCurrentRow(0)
+
+    def visit(self):
+        if self.tabs.currentIndex() == 0 and self.list.currentRow() >= 0:
+            self.destination = self.rows[self.list.currentRow()]
+            self.accept()
+
+    def remove_item(self):
+        if self.list.currentRow() < 0:
+            return
+        row = self.rows[self.list.currentRow()]
+        try:
+            if self.tabs.currentIndex():
+                self.store.revoke(row[0])
+            else:
+                self.store.forget(row["code"])
+        except OSError:
+            self.info.setText("无法保存更改，请检查本机设置。")
+            return
+        self.reload()
+
+
 class Offer(QDialog):
-    def __init__(self, parent, peer, callback):
+    def __init__(self, parent, peer, callback, device="", pin=""):
         super().__init__(parent, Qt.Dialog | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
         self.setWindowTitle("晴窗远程  ·  协助请求")
         self.setWindowModality(Qt.ApplicationModal)
@@ -158,6 +249,13 @@ class Offer(QDialog):
         note = label("仅向你认识并信任的人授权。对方可查看并切换本机所有显示器。允许控制后还可操作键盘和鼠标。", 14, MUTED)
         note.setWordWrap(True)
         root.addWidget(note)
+        self.always = QCheckBox("始终允许该设备按本次权限访问")
+        if device and pin:
+            root.addWidget(label(f"{device_label(device)}    ·    核对码 {pin}", 16, BLUE, True))
+            root.addWidget(self.always)
+            warning = label("请先与对方核对这 6 位数字。勾选后，该设备再次访问时无需密码或手动确认。可在“授权管理”中撤销。", 13, MUTED)
+            warning.setWordWrap(True)
+            root.addWidget(warning)
         self.seconds = 30
         self.count = label("30 秒后自动拒绝", 13, MUTED)
         root.addWidget(self.count)
@@ -181,7 +279,7 @@ class Offer(QDialog):
 
 
 class Sharing(QWidget):
-    def __init__(self, mode, stop):
+    def __init__(self, mode, stop, trusted="", revoke=None):
         super().__init__(None, Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
         self.stop = stop
         self.setWindowTitle("晴窗远程 · 正在共享")
@@ -197,6 +295,9 @@ class Sharing(QWidget):
         bar.addWidget(self.display)
         self.latency = LatencyLabel()
         bar.addWidget(self.latency)
+        if trusted and revoke:
+            bar.addWidget(label(device_label(trusted), 12, MUTED))
+            bar.addWidget(button("撤销并断开", revoke, height=34))
         text = "立即断开   Ctrl+Shift+F11" if self.shortcut else "立即断开"
         bar.addWidget(button(text, stop, "red", 34))
         self.adjustSize()
@@ -245,7 +346,9 @@ class Main(QMainWindow):
         except (ValueError, OSError, TypeError):
             self.fixed = ""
             failed = True
-        self.worker = Worker(self.code)
+        self.devices = Devices(self.code, self.settings.fileName() + ".devices.ini" if settings is not None else None)
+        self.history_route = None
+        self.worker = Worker(self.code, self.devices)
         self.node = self.worker.node
         self.password = self.node.password
         self.worker.event.connect(self.on_event)
@@ -271,6 +374,8 @@ class Main(QMainWindow):
         self.status = label("正在启动", 13, MUTED)
         header.addWidget(self.status)
         header.addSpacing(10)
+        self.permissions = button("授权管理", lambda: self.manage(True), height=36)
+        header.addWidget(self.permissions)
         self.config = button(" 连接设置", self.open_settings, height=36)
         self.config.setIcon(icon("settings"))
         self.config.setIconSize(QSize(18, 18))
@@ -358,7 +463,7 @@ class Main(QMainWindow):
         captions = QVBoxLayout()
         captions.setSpacing(4)
         captions.addWidget(label("允许接收协助请求", 14, bold=True))
-        captions.addWidget(label("每次连接都需要你手动确认", 12, MUTED))
+        captions.addWidget(label("未配对的设备每次都需确认", 12, MUTED))
         row.addLayout(captions)
         row.addStretch()
         self.enabled = Switch()
@@ -374,7 +479,12 @@ class Main(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(30, 28, 30, 26)
         layout.setSpacing(0)
-        layout.addWidget(label("连接远程设备", 23, bold=True))
+        title = QHBoxLayout()
+        title.addWidget(label("连接远程设备", 23, bold=True))
+        title.addStretch()
+        self.history = button("最近连接", lambda: self.manage(False), height=34)
+        title.addWidget(self.history)
+        layout.addLayout(title)
         layout.addSpacing(8)
         self.finder = QWidget()
         row = QHBoxLayout(self.finder)
@@ -399,6 +509,7 @@ class Main(QMainWindow):
             layout.addSpacing(8)
             layout.addWidget(field)
             layout.addSpacing(18)
+        self.target.textChanged.connect(self.target_changed)
         self.target.returnPressed.connect(self.secret.setFocus)
         self.secret.returnPressed.connect(self.connect_device)
         layout.addStretch()
@@ -419,6 +530,7 @@ class Main(QMainWindow):
         code = self.nearby.itemData(index)
         if code:
             self.target.setText(grouped(code))
+            self.target_changed(self.target.text())
             self.secret.setFocus()
 
     def copy(self, text):
@@ -446,9 +558,49 @@ class Main(QMainWindow):
         self.reveal.setIcon(icon("eye" if hidden else "hidden"))
 
     def message(self, text=""):
-        default = ("已启用自定义密码，每次连接仍需本机确认。" if self.fixed else
+        default = ("已启用自定义密码，已配对设备可按授权直接访问。" if self.fixed else
                    "只向可信任的人分享临时密码，连接结束后密码自动更换。")
         self.note.setText(text or default)
+
+    def target_changed(self, text=None):
+        if text is not None:
+            self.history_route = None
+            self.route.setText("自建中继" if self.relay else ("指定 IP 直连" if self.direct else "局域网直连"))
+        code = re.sub("[ -]", "", self.target.text())
+        saved = len(code) == 9 and self.devices.credential(code)
+        if text is not None:
+            self.secret.clear()
+        self.secret.setPlaceholderText("已配对，留空直接连接" if saved else "请输入临时密码或自定义密码")
+
+    def manage(self, incoming):
+        dialog = DeviceManager(self, incoming)
+        dialog.exec_()
+        record = dialog.destination
+        dialog.deleteLater()
+        if self.busy:
+            return
+        if not record:
+            self.target_changed()
+            self.message()
+            return
+        code = record["code"]
+        self.target.setText(grouped(code))
+        self.secret.clear()
+        self.target_changed()
+        self.history_route = (record["relay"], record["direct"])
+        self.route.setText("历史 · " + ("中继" if record["relay"] else "指定 IP" if record["direct"] else "局域网"))
+        if self.devices.credential(code):
+            self.connect_device()
+        else:
+            self.message("已选择最近连接，填写密码后将使用上次的连接方式。")
+            self.secret.setFocus()
+
+    def revoke_and_stop(self, handle):
+        try:
+            self.devices.revoke(handle)
+        except OSError:
+            self.message("授权撤销失败，请在授权管理中重试")
+        self.stop()
 
     def open_settings(self):
         dlg = Settings(self)
@@ -471,6 +623,7 @@ class Main(QMainWindow):
 
     def configure(self):
         enabled = self.enabled.isChecked()
+        self.history_route = None
         self.settings.setValue("enabled", enabled)
         self.route.setText("自建中继" if self.relay else ("指定 IP 直连" if self.direct else "局域网直连"))
         self.worker.call(self.node.configure, enabled, self.relay, self.direct, self.fixed)
@@ -486,18 +639,20 @@ class Main(QMainWindow):
         if len(code) != 9 or code == self.code:
             self.message("请填写另一台电脑的 9 位设备码")
             self.target.setFocus()
+        elif not self.secret.text() and self.devices.credential(code):
+            self.worker.call(self.node.connect, code, None, None, self.history_route)
         elif not password:
             self.message("请输入 10 位临时密码或 12–64 位自定义密码")
             self.secret.setFocus()
         else:
-            self.worker.call(self.node.connect, code, password)
+            self.worker.call(self.node.connect, code, password, None, self.history_route)
 
     def stop(self):
         self.worker.call(self.node.stop)
 
     def set_busy(self, busy):
         self.busy = busy
-        for widget in [self.config, self.enabled, self.target, self.secret, self.finder, *self.tiles]:
+        for widget in [self.history, self.permissions, self.config, self.enabled, self.target, self.secret, self.finder, *self.tiles]:
             widget.setEnabled(not busy)
         self.start.setText("取消连接" if busy else "连接设备   →")
 
@@ -529,7 +684,7 @@ class Main(QMainWindow):
             current = self.target.text().replace(" ", "")
             if current in data:
                 self.nearby.setCurrentIndex(self.nearby.findData(current))
-            elif not current and len(data) == 1:
+            elif not current and not self.secret.text() and len(data) == 1:
                 self.nearby.setCurrentIndex(1)
                 self.target.setText(grouped(next(iter(data))))
             else:
@@ -546,17 +701,25 @@ class Main(QMainWindow):
             self.message("正在连接 " + grouped(data) + " …")
         elif kind == "waiting":
             self.secret.clear()
-            self.message("密码验证通过，等待对方确认…")
+            self.message(f"核对码 {data}    ·    请与对方核对，等待对方确认…" if data else "已验证，等待对方响应…")
         elif kind == "offer":
-            token, peer = data
+            token, peer, device, pin = data
             self.set_busy(True)
-            self.prompt = Offer(self, peer, lambda mode: self.worker.call(self.node.decide, token, mode))
+            def decide(mode):
+                self.worker.call(self.node.decide, token, mode, prompt.always.isChecked())
+            prompt = self.prompt = Offer(self, peer, decide, device, pin)
             self.prompt.show()
             self.prompt.activateWindow()
             QApplication.alert(self.prompt)
         elif kind == "hosting":
+            self.set_busy(True)
+            for dialog in self.findChildren(QDialog):
+                if isinstance(dialog, (Settings, DeviceManager)) and dialog.isVisible():
+                    dialog.reject()
             self.hide()
-            self.sharing = Sharing(data[1], self.stop)
+            _, mode, handle, device = data
+            self.sharing = Sharing(mode, self.stop, device if handle else "",
+                                   lambda: self.revoke_and_stop(handle))
             self.sharing.show()
         elif kind == "viewing":
             token, code, mode = data
@@ -586,6 +749,7 @@ class Main(QMainWindow):
                     window.deleteLater()
             self.viewer = self.sharing = self.prompt = self.token = None
             self.set_busy(False)
+            self.target_changed()
             self.search_lan(True)
             self.message(data)
             self.showNormal()

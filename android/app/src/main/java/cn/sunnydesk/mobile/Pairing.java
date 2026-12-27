@@ -77,7 +77,7 @@ final class Pairing {
         return key;
     }
 
-    static TlsClientProtocol connect(Socket socket, String code, byte[] password) throws Exception {
+    static TlsClientProtocol connect(Socket socket, String code, byte[] password, boolean pairing) throws Exception {
         SecureRandom rng = new SecureRandom();
         byte[] key = exchange(socket, code, password, rng);
         BcTlsCrypto crypto = new BcTlsCrypto(rng);
@@ -85,6 +85,12 @@ final class Pairing {
         Arrays.fill(key, (byte)0);
         TlsClientProtocol protocol = new TlsClientProtocol(socket.getInputStream(), socket.getOutputStream());
         protocol.connect(new AbstractTlsClient(crypto) {
+            protected Vector<ProtocolName> getProtocolNames() {
+                if (!pairing) return null;
+                Vector<ProtocolName> names = new Vector<>();
+                names.add(ProtocolName.asUtf8Encoding("sunnydesk/1.6"));
+                return names;
+            }
             protected ProtocolVersion[] getSupportedVersions() {
                 return new ProtocolVersion[]{ProtocolVersion.TLSv13};
             }

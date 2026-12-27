@@ -11,6 +11,12 @@ import org.bouncycastle.tls.TlsClientProtocol;
 
 /** Standalone networking component. No Android dependencies, so it can also run in JVM integration tests. */
 final class DeskClient implements Runnable, Closeable {
+    interface Trust {
+        String identity();
+        String load(String code) throws Exception;
+        void save(String code, String credential) throws Exception;
+    }
+
     interface Listener {
         void status(String text);
         void connected(boolean control);
@@ -26,6 +32,7 @@ final class DeskClient implements Runnable, Closeable {
     private final int route;
     private final byte[] password;
     private final Listener listener;
+    private final Trust trust;
     private final Socket tcp = new Socket();
     private final LanDiscovery discovery=new LanDiscovery();
     private final LanDiscovery.Path wifi;
@@ -37,11 +44,12 @@ final class DeskClient implements Runnable, Closeable {
     private volatile String error;
 
     DeskClient(String code, String pass, int route, String address, Listener listener) {
-        this(code,pass,route,address,listener,null,null);
+        this(code,pass,route,address,listener,null,null,null);
     }
 
     DeskClient(String code,String pass,int route,String address,Listener listener,
-               LanDiscovery.Path wifi,InetSocketAddress nearby) {
+               LanDiscovery.Path wifi,InetSocketAddress nearby,Trust trust) {
+        this.trust=trust;
         this.nearby=nearby;
         this.wifi=wifi;
         this.code=code;
@@ -111,45 +119,21 @@ final class DeskClient implements Runnable, Closeable {
         error="无法连接，请检查网络设置";
         try {
             open();
-            error="验证失败，请核对电脑设备码和连接密码";
-            listener.status("正在验证连接密码…");
-            TlsClientProtocol tls=Pairing.connect(tcp,code,password);
-            Arrays.fill(password,(byte)0);
-            OutputStream out=tls.getOutputStream();
-            DataInputStream in=new DataInputStream(new BufferedInputStream(tls.getInputStream(),32768));
-            out.write(packet('R'));
-            out.flush();
-            receive(in,'W',0);
-            listener.status("验证通过，等待电脑端确认…");
-            tcp.setSoTimeout(38000);
-            error="电脑已拒绝请求或确认超时";
-            String mode=new String(receive(in,'Y',7),StandardCharsets.US_ASCII);
-            if (!mode.equals("control") && !mode.equals("view")) throw new IOException();
-            control=mode.equals("control");
-            tcp.setSoTimeout(18000);
-            error="电脑已断开连接或网络中断";
-            writer=new Thread(()->writeLoop(out),"SunnyDesk-send");
-            writer.start();
-            send(packet('D'));
-            listener.connected(control);
-            while (!closed.get()) {
-                int tag=in.readUnsignedByte(), size=in.readInt();
-                if (tag=='D' && size==3) {
-                    int count=in.readUnsignedByte(), index=in.readUnsignedByte(), fps=in.readUnsignedByte();
-                    if (index>=count || (fps!=15 && fps!=30 && fps!=60)) throw new IOException("Invalid display");
-                    listener.display(count,index,fps);
-                    continue;
-                }
-                if (tag=='L' && size==4) {
-                    int ms=in.readInt();
-                    if (ms<0) throw new IOException("Invalid latency");
-                    listener.latency(ms);
-                    continue;
-                }
-                if (tag!='F' || size<8 || size>8*1024*1024) throw new IOException("Invalid frame");
-                byte[] frame=new byte[size];
-                in.readFully(frame);
-                listener.frame(frame);
+            boolean paired=password.length==0;
+            if (paired) {
+                error="配对凭据不可用，请输入密码重新连接";
+                listener.status("正在验证设备授权…");
+                String credential=trust.load(code);
+                if (!credential.matches("[a-f0-9]{96}")) throw new IOException();
+                OutputStream raw=tcp.getOutputStream();
+                raw.write(Pairing.ascii("T"+credential.substring(0,32)));
+                raw.flush();
+                byte[] key=Pairing.ascii("trusted/"+credential.substring(32));
+                try { handshake(key,true); } finally { Arrays.fill(key,(byte)0); }
+            } else {
+                error="验证失败，请核对电脑设备码和连接密码";
+                listener.status("正在验证连接密码…");
+                handshake(password,false);
             }
         } catch (Exception e) {
             if (closed.get()) error="已断开连接";
@@ -157,6 +141,74 @@ final class DeskClient implements Runnable, Closeable {
             Arrays.fill(password,(byte)0);
             close();
             listener.ended(error);
+        }
+    }
+
+    private void handshake(byte[] key,boolean paired) throws Exception {
+        TlsClientProtocol tls=Pairing.connect(tcp,code,key,trust!=null);
+        Arrays.fill(key,(byte)0);
+        OutputStream out=tls.getOutputStream();
+        DataInputStream in=new DataInputStream(new BufferedInputStream(tls.getInputStream(),32768));
+        out.write(packet('R'));
+        out.flush();
+        byte[] pin=receive(in,'W',6);
+        if (pin.length!=0) {
+            String digits=new String(pin,StandardCharsets.US_ASCII);
+            if (paired || !digits.matches("[0-9]{6}")) throw new IOException();
+            if (trust==null) throw new IOException();
+            String identity=trust.identity();
+            out.write(packet('J',Pairing.ascii(identity)));
+            out.flush();
+            listener.status("核对码 "+digits+" · 等待电脑端确认");
+        } else listener.status("验证通过，等待电脑端响应…");
+        tcp.setSoTimeout(38000);
+        error="电脑已拒绝请求或确认超时";
+        int response=in.readUnsignedByte();
+        if (response=='T' && pin.length==6 && trust!=null) {
+            error="无法安全保存配对凭据，请重新连接";
+            if (in.readInt()!=96) throw new IOException();
+            byte[] token=new byte[96];
+            in.readFully(token);
+            String value=new String(token,StandardCharsets.US_ASCII);
+            if (!value.matches("[a-f0-9]{96}")) throw new IOException();
+            trust.save(code,value);
+            out.write(packet('S'));
+            out.flush();
+            response=in.readUnsignedByte();
+            error="电脑未能确认授权，请输入密码重新连接";
+        }
+        if (response!='Y') throw new IOException();
+        int len=in.readInt();
+        if (len!=4 && len!=7) throw new IOException();
+        byte[] permission=new byte[len];
+        in.readFully(permission);
+        String mode=new String(permission,StandardCharsets.US_ASCII);
+        if (!mode.equals("control") && !mode.equals("view")) throw new IOException();
+        control=mode.equals("control");
+        tcp.setSoTimeout(18000);
+        error="电脑已断开连接或网络中断";
+        writer=new Thread(()->writeLoop(out),"SunnyDesk-send");
+        writer.start();
+        send(packet('D'));
+        listener.connected(control);
+        while (!closed.get()) {
+            int tag=in.readUnsignedByte(), size=in.readInt();
+            if (tag=='D' && size==3) {
+                int count=in.readUnsignedByte(), index=in.readUnsignedByte(), fps=in.readUnsignedByte();
+                if (index>=count || (fps!=15 && fps!=30 && fps!=60)) throw new IOException("Invalid display");
+                listener.display(count,index,fps);
+                continue;
+            }
+            if (tag=='L' && size==4) {
+                int ms=in.readInt();
+                if (ms<0) throw new IOException("Invalid latency");
+                listener.latency(ms);
+                continue;
+            }
+            if (tag!='F' || size<8 || size>8*1024*1024) throw new IOException("Invalid frame");
+            byte[] frame=new byte[size];
+            in.readFully(frame);
+            listener.frame(frame);
         }
     }
 

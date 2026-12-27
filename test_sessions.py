@@ -4,12 +4,14 @@ import ctypes
 import io
 import ipaddress
 import socket
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from PIL import Image
 
 import transport
+from devices import Devices
 from desktop import Capture, Controls, Input, EVENT, MOVE, KEYDOWN, DOWN
 from relay import Relay
 from session import Node
@@ -202,6 +204,97 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(MOVE, 201, 302))
             await until(lambda: len(self.sent) == 1)
             self.assertEqual(self.sent[0].data.mouse.dx, 201)
+
+    def enable_pairing(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.storage = temp.name + "/devices.ini"
+        for node in (self.host, self.viewer):
+            node.devices = Devices(node.code, self.storage)
+
+    async def end_pair(self):
+        self.viewer.stop()
+        await until(lambda: not self.host.session and not self.viewer.session)
+        self.viewer_events.clear()
+        self.host_events.clear()
+
+    async def pair(self, mode):
+        self.dial()
+        await until(lambda: self.host.offer)
+        _, _, device, pin = next(data for k, data in self.host_events if k == "offer")
+        self.assertEqual(device, "W" + self.viewer.code)
+        self.assertRegex(pin, r"^[0-9]{6}$")
+        self.assertIn(("waiting", pin), self.viewer_events)
+        self.host.decide(self.host.token, mode, True)
+        await until(lambda: any(k == "frame" for k, _ in self.viewer_events))
+        await self.end_pair()
+
+    async def test_pair_reopen_revoke(self):
+        self.enable_pairing()
+        await self.start()
+        await self.pair("view")
+        for node in (self.host, self.viewer):
+            node.devices = Devices(node.code, self.storage)
+        self.assertEqual(self.viewer.devices.recent()[0]["code"], self.host.code)
+        handle, device, mode, _ = self.host.devices.grants()[0]
+        self.assertEqual((mode, device), ("view", "W" + self.viewer.code))
+        self.viewer.connect(self.host.code, None, ["127.0.0.1"])
+        await until(lambda: any(k == "frame" for k, _ in self.viewer_events))
+        self.assertFalse(any(k == "offer" for k, _ in self.host_events))
+        self.assertIn(("viewing", (self.viewer.token, self.host.code, "view")), self.viewer_events)
+        self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(KEYDOWN, 65, 0))
+        await asyncio.sleep(.05)
+        self.assertFalse(self.sent)
+        await self.end_pair()
+        self.host.devices.revoke(handle)
+        self.viewer.connect(self.host.code, None, ["127.0.0.1"])
+        await until(lambda: not self.viewer.session and not self.host.session)
+        self.assertFalse(any(k in ("viewing", "frame") for k, _ in self.viewer_events))
+        self.assertFalse(self.host.devices.grants())
+        self.viewer.devices.forget(self.host.code)
+        self.assertFalse(self.viewer.devices.recent())
+        self.assertFalse(self.viewer.devices.credential(self.host.code))
+
+    async def test_relay_pairing_requires_the_original_credential(self):
+        self.enable_pairing()
+        await self.start(True)
+        await self.pair("control")
+        await until(lambda: self.host.code.encode() in self.relay.waiting)
+        saved = self.viewer.devices.credential(self.host.code)
+        self.viewer.devices.save("out/" + self.host.code, {"credential": saved[:32] + "f"*64})
+        self.viewer.connect(self.host.code, None)
+        await until(lambda: not self.viewer.session and not self.host.session)
+        self.assertFalse(any(k == "hosting" for k, _ in self.host_events))
+        self.viewer.devices.save("out/" + self.host.code, {"credential": saved})
+        await until(lambda: self.host.code.encode() in self.relay.waiting)
+        self.viewer.connect(self.host.code, None)
+        await until(lambda: any(k == "frame" for k, _ in self.viewer_events))
+        self.assertFalse(any(k == "offer" for k, _ in self.host_events))
+        self.viewer.enqueue(self.viewer.token, b"I", EVENT.pack(KEYDOWN, 65, 0))
+        await until(lambda: len(self.sent) == 1)
+        self.assertEqual(len(self.viewer.devices.recent()), 1)
+
+    async def test_history_only_on_approval(self):
+        self.enable_pairing()
+        await self.start()
+        self.dial()
+        await until(lambda: self.host.offer)
+        self.host.decide(self.host.token, None, True)
+        await until(lambda: not self.viewer.session and not self.host.session)
+        self.assertFalse(self.viewer.devices.recent())
+        self.assertFalse(self.host.devices.grants())
+        await self.approved("control")
+        self.assertEqual(self.viewer.devices.recent()[0]["code"], self.host.code)
+        self.assertFalse(self.viewer.devices.credential(self.host.code))
+        self.assertFalse(self.host.devices.grants())
+
+    async def test_legacy_viewer_has_no_trust_option(self):
+        self.enable_pairing()
+        self.viewer.devices = None
+        await self.start()
+        await self.approved("control")
+        self.assertFalse(next(data[-1] for k, data in self.host_events if k == "offer"))
+        self.assertFalse(self.host.devices.grants())
 
     async def test_switch_and_rate(self):
         self.host.capture = DualPattern

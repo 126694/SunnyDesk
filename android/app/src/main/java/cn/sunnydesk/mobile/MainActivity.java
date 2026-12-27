@@ -24,6 +24,8 @@ public final class MainActivity extends Activity {
     static final int BLUE=0xff2762e8, INK=0xff192c4a, MUTED=0xff637792, BG=0xfff2f6fd,
             DARK=0xff142039, WHITE=Color.WHITE, MATCH=-1, WRAP=-2;
     private SharedPreferences prefs;
+    private PairedDevices paired;
+    private TextView forget;
     private FrameLayout root;
     private EditText code,secret,address;
     private TextView status,connect,show,modeLabel,quality,rateButton,monitorButton,hint;
@@ -118,6 +120,7 @@ public final class MainActivity extends Activity {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs=getSharedPreferences("devices",MODE_PRIVATE);
+        paired=new PairedDevices(prefs);
         route=prefs.getInt("route",AUTO);
         level=prefs.getInt("level",1);
         root=new FrameLayout(this);
@@ -226,6 +229,21 @@ public final class MainActivity extends Activity {
         });
         pass.addView(show);
         card.addView(pass);
+        forget=action("已获授权 · 忘记此电脑的配对",BLUE,0,13,()->{
+            String id=code.getText().toString();
+            if (pending!=null || !paired.has(id)) return;
+            dialog=new AlertDialog.Builder(this).setTitle("忘记 "+id+" 的配对？")
+                    .setMessage("下次访问需要输入密码并由电脑确认。")
+                    .setNegativeButton("取消",null)
+                    .setPositiveButton("忘记",(d,w)->{ paired.forget(id); updatePairing(); }).show();
+        });
+        card.addView(forget);
+        code.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable value) { updatePairing(); }
+        });
+        updatePairing();
         gap(card,22);
         connect=action("连接电脑   →",WHITE,BLUE,16,()->{
             if (pending==null) begin(); else cancelPending();
@@ -235,11 +253,17 @@ public final class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setMinHeight(dp(42));
         body.addView(status);
-        TextView notice=text("连接前需电脑端确认   ·   切到后台自动断开",12,MUTED,false);
+        TextView notice=text("已配对可直接访问   ·   切到后台自动断开",12,MUTED,false);
         notice.setGravity(Gravity.CENTER);
         body.addView(notice);
         switchMode(route);
         body.requestFocus();
+    }
+
+    private void updatePairing() {
+        boolean saved=paired.has(code.getText().toString());
+        forget.setVisibility(saved?View.VISIBLE:View.GONE);
+        secret.setHint(saved?"已配对，留空直接连接":"输入临时密码或自定义密码");
     }
 
     private void switchMode(int next) {
@@ -317,7 +341,7 @@ public final class MainActivity extends Activity {
     }
 
     private void busy(boolean active,String msg) {
-        for (View v:new View[]{code,secret,address,show,refresh,tabs[0],tabs[1],tabs[2]}) v.setEnabled(!active);
+        for (View v:new View[]{code,secret,address,show,forget,refresh,tabs[0],tabs[1],tabs[2]}) v.setEnabled(!active);
         status.setText(msg);
         status.setTextColor(active?BLUE:0xffb24738);
         connect.setText(active?"取消连接":"连接电脑   →");
@@ -332,7 +356,7 @@ public final class MainActivity extends Activity {
             busy(false,"这台电脑已连接，请从设备总览中选择");
             return;
         }
-        if (pw.isEmpty()) {
+        if (pw.isEmpty() && (secret.length()!=0 || !paired.has(id))) {
             busy(false,"请输入 10 位临时密码或 12–64 位自定义密码"); return;
         }
         try { if (route!=AUTO) DeskClient.endpoint(addr,route); }
@@ -367,11 +391,17 @@ public final class MainActivity extends Activity {
         Session(String id,String password,String addr) {
             this.id=id;
             owner=new DeskClient(id,password,route,addr,this,
-                    route==AUTO?WifiPath.find(MainActivity.this):null,nearby.get(id));
+                    route==AUTO?WifiPath.find(MainActivity.this):null,nearby.get(id),paired);
         }
 
         void post(Runnable work) { runOnUiThread(()->{ if (!closed) work.run(); }); }
-        public void status(String msg) { post(()->{ if (pending==this) status.setText(msg); }); }
+        public void status(String msg) {
+            post(()->{
+                if (pending!=this) return;
+                status.setText(msg);
+                if (msg.startsWith("核对码 ")) connect.setText(msg.substring(0,10)+" · 取消连接");
+            });
+        }
         public void connected(boolean allowed) {
             post(()->{
                 if (pending!=this) return;
@@ -502,6 +532,7 @@ public final class MainActivity extends Activity {
             pending=null;
             s.close();
             busy(false,msg);
+            updatePairing();
             scan(false);
             return;
         }
@@ -533,7 +564,7 @@ public final class MainActivity extends Activity {
     private void confirmDisconnectAll() {
         dialog=new AlertDialog.Builder(this)
                 .setTitle("断开全部 "+sessions.size()+" 台电脑？")
-                .setMessage("重新连接时需要输入连接密码，并由每台电脑确认。")
+                .setMessage("未配对的电脑重新连接时需要密码和确认。")
                 .setNegativeButton("取消",null)
                 .setPositiveButton("全部断开",(d,which)->disconnectAll("已断开全部连接"))
                 .show();
