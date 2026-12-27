@@ -1,6 +1,6 @@
-# 晴窗远程 Android 控制端 1.6
+# 晴窗远程 Android 控制端 1.7
 
-用一台安卓手机或平板同时连接多台 Windows 电脑。可覆盖安装本项目 1.5 版 APK。帧率、多屏和自定义密码功能需搭配 Windows 1.5，中继无需升级。APK 支持 Android 8.0（API 26）及以上，包名为 cn.sunnydesk.mobile。使用本机生成的证书签名，未上架应用商店。
+用一台安卓手机或平板同时连接多台 Windows 电脑。可覆盖安装本项目同签名的 1.5 和 1.6 版 APK。帧率、多屏和自定义密码功能需搭配 Windows 1.5，中继无需升级。APK 支持 Android 8.0（API 26）及以上，包名为 cn.sunnydesk.mobile。使用本机生成的证书签名，未上架应用商店。
 
 ## 始终允许此安卓设备
 
@@ -34,6 +34,15 @@
 - 电脑有多个扩展屏时，点击底栏“切屏”循环查看，1 为主屏。全屏时需先退出全屏。每台电脑独立记录本次会话选中的屏幕。仅观看模式也能切屏。显示器布局变化后请重新连接。
 - 在被控电脑的“连接设置”中可选择自定义密码。密码为 12–64 位可见 ASCII 字符，区分大小写，不含空格。安卓端在原密码框直接填写。未配对设备每次连接都需要电脑端确认。
 
+## 平板实体键盘
+
+连接磁吸键盘、蓝牙键盘或 USB 键盘后，确认平板能在本地应用打字。进入获准控制的电脑，轻点远程桌面上的输入位置，直接打字即可。普通和全屏模式都支持，无需打开底栏“软键盘”。已有 Windows 1.5 或 1.6 的电脑无需为实体键盘升级。
+
+- 支持美式键位的字母、数字、标点、空格、回车、退格、删除、方向键、Tab、Esc、Home、End、PgUp、PgDn、F1–F12 和长按连发。可使用 Shift 选择文本，或用 Ctrl+A、Ctrl+C、Ctrl+V、Ctrl+Z 操作电脑上的内容。
+- 中文输入请在远程电脑切换到中文输入法，再用实体键盘输入拼音、选词。字符和大小写由电脑端键盘布局、输入法和锁定状态决定。
+- Fn 组合键以平板交给应用的键值为准。亮度、音量、系统导航及部分系统快捷键可能由平板处理。如 Esc 或 Tab 无法送达，可退出全屏，使用底栏同名按键。
+- 按键只发给当前显示且允许控制的电脑。设备码、密码、总览、弹窗和“仅观看”界面不会把实体按键发给电脑。切换电脑或屏幕、拔下键盘或窗口失焦时会释放按住的键。
+
 ## 手机操作
 
 | 动作 | 效果 |
@@ -48,10 +57,10 @@
 | 点击底栏“全屏” | 自动切换到横屏并隐藏工具栏。点“退出全屏”、按返回键或断开连接时恢复进入前的方向设置 |
 | 点击底栏画质按钮 | 循环切换流畅、均衡、高清 |
 | 左右滑动底栏 | 查看滚轮、回车、退格、Esc 和 Tab 等按键 |
-| 点击“键盘” | 输入英文、数字、半角符号，或使用方向键和全选、复制、粘贴、撤销快捷键 |
+| 点击“软键盘” | 输入英文、数字、半角符号，或使用方向键和全选、复制、粘贴、撤销快捷键 |
 | 点“断开” | 仅结束对应会话。电脑端也可以随时断开 |
 
-键盘按美式英文布局发送，每次最多 48 个字符。请在电脑端切到英文输入法并关闭大写锁定。暂不直接发送中文。复制和粘贴只在电脑内执行，不会同步两端剪贴板。仅观看时可以缩放和平移，不能操作键鼠。
+“软键盘”弹窗按美式英文布局发送，每次最多 48 个字符。请在电脑端切到英文输入法并关闭大写锁定。弹窗暂不直接发送中文。复制和粘贴只在电脑内执行，不会同步两端剪贴板。仅观看时可以缩放和平移，不能操作键鼠。
 
 ## 查看延迟
 
@@ -63,7 +72,7 @@
 - 程序申请网络和网络状态权限，无需无障碍服务或 Android 屏幕录制权限。
 - 手机保留上次设备码、连接方式、手动地址和画质，不将连接密码写入本地设置。
 - 使用与 Windows 端一致的 python-spake2 0.9 兼容配对格式和 TLS 1.3。中继可见设备码和连接元数据。实现尚未经过独立安全审计。
-- 已在 Android 9 x86_64 模拟器与 Windows 隔离测试端上完成安装、配对、测试画面、触控、键盘、旋转和断开验证，并验证了三台模拟电脑同时在线（两台可控、一台仅观看）。未在实体手机或真实公网环境做端到端测试。
+- 早期版本已在 Android 9 x86_64 模拟器与 Windows 隔离测试端上完成安装、配对、测试画面、触控、键盘、旋转和断开验证，并验证了三台模拟电脑同时在线（两台可控、一台仅观看）。1.7 的实体键盘已做 JVM 按键测试和 Windows 模拟接收端联调，未在华为平板真机或真实公网环境做端到端测试。
 
 ## 源码与构建
 
@@ -80,7 +89,9 @@
 如需运行 JVM 与 Windows 互通测试，请在包含本项目 Windows 源码的根目录先按其 README 配置 .buildenv，完成一次 Android 构建，然后执行以下命令。
 
 ```powershell
-javac --release 8 -encoding UTF-8 -cp "build/mobile/*" -d build/mobile/test android/app/src/main/java/cn/sunnydesk/mobile/Pairing.java android/app/src/main/java/cn/sunnydesk/mobile/DeskClient.java android/app/src/main/java/cn/sunnydesk/mobile/LanDiscovery.java android/app/src/main/java/cn/sunnydesk/mobile/TwoFinger.java android/tests/Peer.java
+$j = "android/app/src/main/java/cn/sunnydesk/mobile"
+javac --release 8 -encoding UTF-8 -cp "build/mobile/*;build/mobile/android-35/android.jar" -d build/mobile/test "$j/Pairing.java" "$j/DeskClient.java" "$j/LanDiscovery.java" "$j/TwoFinger.java" "$j/PhysicalKeyboard.java" android/tests/KeyboardTest.java android/tests/Peer.java
+java -cp build/mobile/test cn.sunnydesk.mobile.KeyboardTest
 .\.buildenv\Scripts\python.exe android\tests\interop.py
 ```
 

@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.*;
+import android.hardware.input.InputManager;
 import android.os.*;
 import android.text.*;
 import android.text.method.PasswordTransformationMethod;
@@ -45,6 +46,16 @@ public final class MainActivity extends Activity {
     private TextView returnButton;
     private LinearLayout deviceTabs;
     private DesktopView desktop;
+    private PhysicalKeyboard physical;
+    private boolean resumed;
+    private final InputManager.InputDeviceListener inputDevices=new InputManager.InputDeviceListener() {
+        public void onInputDeviceAdded(int id) {}
+        public void onInputDeviceChanged(int id) {}
+        public void onInputDeviceRemoved(int id) {
+            // An unplugged keyboard may never deliver key-up events.
+            if (physical!=null) physical.release();
+        }
+    };
     private View toolbar,footer;
     private TextView exitFull,latency,fullLatency;
     private int normalOrientation;
@@ -123,7 +134,12 @@ public final class MainActivity extends Activity {
         paired=new PairedDevices(prefs);
         route=prefs.getInt("route",AUTO);
         level=prefs.getInt("level",1);
-        root=new FrameLayout(this);
+        root=new FrameLayout(this) {
+            @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
+                // A tablet IME can consume hardware keys before Activity.dispatchKeyEvent.
+                return remoteKey(event) || super.dispatchKeyEventPreIme(event);
+            }
+        };
         root.setOnApplyWindowInsetsListener((v,i)->{
             v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),
                     i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());
@@ -490,7 +506,32 @@ public final class MainActivity extends Activity {
         else if (!sessions.isEmpty()) showOverview();
     }
 
+    private boolean remoteKey(KeyEvent event) {
+        if (physical==null || !resumed || !hasWindowFocus() || active==null || active.closed ||
+                !active.control || active.image==null || active.pendingMonitor>=0 ||
+                (dialog!=null && dialog.isShowing()) || getCurrentFocus() instanceof EditText ||
+                (event.getFlags()&KeyEvent.FLAG_SOFT_KEYBOARD)!=0) return false;
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD)) {
+            // A keyboard's arrow cluster can be reported as a directional pad.
+            InputDevice device=event.getDevice();
+            if (!event.isFromSource(InputDevice.SOURCE_DPAD) || device==null ||
+                    device.getKeyboardType()!=InputDevice.KEYBOARD_TYPE_ALPHABETIC) return false;
+        }
+        return physical.handle(event.getKeyCode(),event.getAction(),event.getRepeatCount(),
+                event.getMetaState(),event.isCanceled());
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        return remoteKey(event) || super.dispatchKeyEvent(event);
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused) releaseInput();
+    }
+
     private void releaseInput() {
+        if (physical!=null) physical.release();
         if (desktop!=null) {
             desktop.cancelTouch();
             active.owner.event(RELEASE,0,0);
@@ -502,6 +543,7 @@ public final class MainActivity extends Activity {
         if (fullscreen) setFull(false);
         if (dialog!=null) { dialog.dismiss(); dialog=null; }
         releaseInput();
+        physical=null;
         if (active!=null) {
             active.focused=false;
             active.owner.quality(0);
@@ -691,6 +733,11 @@ public final class MainActivity extends Activity {
         desktop=new DesktopView(this,client,control);
         if (s.image!=null) desktop.show(s.image,s.cursorX,s.cursorY);
         page.addView(desktop,new LinearLayout.LayoutParams(MATCH,0,1));
+        if (control) {
+            physical=new PhysicalKeyboard((vk,down)->client.event(down?KEYDOWN:KEYUP,vk,0));
+            desktop.setFocusableInTouchMode(true);
+            desktop.requestFocus();
+        }
         hint=text(control?"轻点左击 · 长按右击 · 双指上下滚动 · 捏合缩放":"双指缩放和平移 · 电脑端仅允许观看",12,0xffa9bcdb,false);
         hint.setGravity(Gravity.CENTER);
         pad(hint,4,9);
@@ -729,7 +776,7 @@ public final class MainActivity extends Activity {
         row.addView(monitorButton,WRAP,dp(42));
         updateTools(s);
         if (control) {
-            tool(row,"键盘",()->keyboard(s));
+            tool(row,"软键盘",()->keyboard(s));
             tool(row,"↑ 滚轮",()->client.event(WHEEL,32768+240,0));
             tool(row,"↓ 滚轮",()->client.event(WHEEL,32768-240,0));
         }
@@ -787,7 +834,7 @@ public final class MainActivity extends Activity {
         if (on==fullscreen) return;
         if (on) normalOrientation=getRequestedOrientation();
         fullscreen=on;
-        desktop.cancelTouch();
+        releaseInput();
         toolbar.setVisibility(on?View.GONE:View.VISIBLE);
         footer.setVisibility(on?View.GONE:View.VISIBLE);
         exitFull.setVisibility(on?View.VISIBLE:View.GONE);
@@ -822,6 +869,7 @@ public final class MainActivity extends Activity {
 
     private void keyboard(Session target) {
         if (active!=target || !target.control) return;
+        releaseInput();
         DeskClient client=target.owner;
         LinearLayout box=line(true);
         pad(box,16,14);
@@ -830,7 +878,7 @@ public final class MainActivity extends Activity {
         entry.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_ACTION_SEND);
         box.addView(field(entry));
         gap(box,8);
-        TextView description=text("请将电脑切换到英文输入法，每次最多 48 个字符。",12,MUTED,false);
+        TextView description=text("使用实体键盘请关闭此窗口，直接在远程画面打字。此处限 48 个半角字符，请将电脑切换到英文输入法。",12,MUTED,false);
         box.addView(description);
         gap(box,10);
         LinearLayout shortcuts=line(false);
@@ -906,16 +954,23 @@ public final class MainActivity extends Activity {
         } else disconnect(active,"已断开连接");
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed=true;
+    }
     protected void onPause() {
+        resumed=false;
         releaseInput();
         super.onPause();
     }
     protected void onStart() {
         super.onStart();
+        getSystemService(InputManager.class).registerInputDeviceListener(inputDevices,null);
         foreground=true;
         scan(true);
     }
     protected void onStop() {
+        getSystemService(InputManager.class).unregisterInputDeviceListener(inputDevices);
         foreground=false;
         stopSearch();
         if (pending!=null || !sessions.isEmpty()) disconnectAll("切到后台，已断开全部连接");

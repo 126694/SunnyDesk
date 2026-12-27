@@ -65,8 +65,9 @@ async def check(mode, use_relay=False, wrong=False, discovery=False, dual=False,
     else:
         assert not samples
     if mode=='control' and not wrong:
-        assert len(sent)==5 and sent[0].data.mouse.dx==12345 and sent[0].data.mouse.dy==54321
-        assert sent[2].data.key.vk==67
+        assert len(sent)==7 and sent[0].data.mouse.dx==12345 and sent[0].data.mouse.dy==54321
+        assert [(event.data.key.vk, event.data.key.flags) for event in sent[1:]] == [
+            (0xA2, 0), (67, 0), (67, 2), (0xA2, 2), (0x27, 1), (0x27, 3)]
     else:
         assert not sent
     await asyncio.sleep(.12)

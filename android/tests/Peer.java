@@ -1,6 +1,7 @@
 package cn.sunnydesk.mobile;
 import java.io.*;
 import java.util.*;
+import static android.view.KeyEvent.*;
 
 public class Peer implements DeskClient.Listener {
     private static void verifyGestures() {
@@ -36,7 +37,14 @@ public class Peer implements DeskClient.Listener {
         System.out.println(control?"CONTROL":"VIEW");
         client.quality(0);
         client.event(DeskClient.MOVE, 12345, 54321);
-        client.shortcut(17, 67);
+        PhysicalKeyboard keys=new PhysicalKeyboard((vk,down)->
+                client.event(down?DeskClient.KEYDOWN:DeskClient.KEYUP,vk,0));
+        keys.handle(KEYCODE_CTRL_LEFT,ACTION_DOWN,0,META_CTRL_ON,false);
+        keys.handle(KEYCODE_C,ACTION_DOWN,0,META_CTRL_ON,false);
+        keys.handle(KEYCODE_C,ACTION_UP,0,META_CTRL_ON,false);
+        keys.handle(KEYCODE_CTRL_LEFT,ACTION_UP,0,0,false);
+        keys.handle(KEYCODE_DPAD_RIGHT,ACTION_DOWN,0,0,false);
+        keys.release();
     }
     public void frame(byte[] frame) throws IOException {
         if ((frame[4]&255)!=255 || (frame[5]&255)!=216) throw new IOException();
