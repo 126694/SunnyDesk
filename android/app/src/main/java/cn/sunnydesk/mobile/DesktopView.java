@@ -11,6 +11,7 @@ final class DesktopView extends View {
     private final boolean control;
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
     private final RectF desktop=new RectF();
+    private final RemotePointer pointer=new RemotePointer();
     private final float dp,slop;
     private Bitmap frame;
     private int cursorX,cursorY;
@@ -85,10 +86,28 @@ final class DesktopView extends View {
         }
     }
 
+    private int remoteX(float x) { return RemotePointer.coordinate(x,desktop.left,desktop.width()); }
+    private int remoteY(float y) { return RemotePointer.coordinate(y,desktop.top,desktop.height()); }
+
     private void move(float x,float y) {
-        int px=Math.round(65535f*(x-desktop.left)/Math.max(1,desktop.width()-1));
-        int py=Math.round(65535f*(y-desktop.top)/Math.max(1,desktop.height()-1));
-        link.event(MOVE,Math.min(65535,Math.max(0,px)),Math.min(65535,Math.max(0,py)));
+        link.event(MOVE,remoteX(x),remoteY(y));
+    }
+
+    @Override public boolean onGenericMotionEvent(MotionEvent e) {
+        if (e.getActionMasked()!=MotionEvent.ACTION_SCROLL ||
+                !e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(e);
+        float x=e.getX(),y=e.getY();
+        if (!control || frame==null || !hasWindowFocus() || !desktop.contains(x,y)) {
+            pointer.resetWheel();
+            return super.onGenericMotionEvent(e);
+        }
+        float ticks=e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        if (ticks==0 && e.getAxisValue(MotionEvent.AXIS_HSCROLL)==0)
+            ticks=e.getAxisValue(MotionEvent.AXIS_SCROLL);
+        if (ticks==0) return super.onGenericMotionEvent(e);
+        int delta=pointer.wheel(ticks,e.getEventTime());
+        if (delta!=0) link.scrollAt(remoteX(x),remoteY(y),delta);
+        return true;
     }
 
     private void rightClick() {
@@ -102,6 +121,7 @@ final class DesktopView extends View {
     }
 
     void cancelTouch() {
+        pointer.resetWheel();
         removeCallbacks(longPress);
         if (dragging) link.event(UP,1,0);
         pressing=dragging=multi=threeFingers=false;

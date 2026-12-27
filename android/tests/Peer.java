@@ -4,6 +4,29 @@ import java.util.*;
 import static android.view.KeyEvent.*;
 
 public class Peer implements DeskClient.Listener {
+    private static void verifyWheel() {
+        RemotePointer pointer=new RemotePointer();
+        if (pointer.wheel(1,0)!=120 || pointer.wheel(-2,10)!=-240 ||
+                pointer.wheel(15,20)!=1200 || pointer.wheel(-15,30)!=-1200)
+            throw new AssertionError("mouse wheel direction or limit");
+        for (int i=0;i<120;i++) {
+            if (pointer.wheel(1f/120,50+i)!=(i==119?120:0))
+                throw new AssertionError("high-resolution mouse wheel");
+        }
+        if (pointer.wheel(-.75f,200)!=0 || pointer.wheel(.5f,210)!=0 ||
+                pointer.wheel(.5f,220)!=120 || pointer.wheel(.5f,230)!=0 ||
+                pointer.wheel(.5f,1000)!=0)
+            throw new AssertionError("wheel reversal or idle reset");
+        pointer.resetWheel();
+        if (pointer.wheel(.5f,1010)!=0 || pointer.wheel(Float.NaN,1020)!=0)
+            throw new AssertionError("wheel reset or invalid value");
+        if (RemotePointer.coordinate(110,10,201)!=32768 ||
+                RemotePointer.coordinate(50,-50,401)!=16384 ||
+                RemotePointer.coordinate(210,10,201)!=65535 ||
+                RemotePointer.coordinate(0,10,201)!=0)
+            throw new AssertionError("scaled desktop coordinates");
+    }
+
     private static void verifyGestures() {
         TwoFinger gesture=new TwoFinger();
         gesture.begin(100,100,100,80,8,1,true);
@@ -45,6 +68,10 @@ public class Peer implements DeskClient.Listener {
         keys.handle(KEYCODE_CTRL_LEFT,ACTION_UP,0,0,false);
         keys.handle(KEYCODE_DPAD_RIGHT,ACTION_DOWN,0,0,false);
         keys.release();
+        RemotePointer pointer=new RemotePointer();
+        client.scrollAt(RemotePointer.coordinate(50,-50,401),32768,pointer.wheel(1,0));
+        client.scrollAt(44000,23456,pointer.wheel(-.5f,5));
+        client.scrollAt(45123,23456,pointer.wheel(-1.5f,10));
     }
     public void frame(byte[] frame) throws IOException {
         if ((frame[4]&255)!=255 || (frame[5]&255)!=216) throw new IOException();
@@ -54,6 +81,7 @@ public class Peer implements DeskClient.Listener {
     }
     public static void main(String[] args) throws Exception {
         verifyGestures();
+        verifyWheel();
         if (!DeskClient.connectionPassword("AbcdE 23456").equals("ABCDE23456") ||
                 !DeskClient.connectionPassword("Desk-MixedCase!4").equals("Desk-MixedCase!4") ||
                 !DeskClient.connectionPassword("short").isEmpty()) throw new AssertionError("password");

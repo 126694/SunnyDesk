@@ -233,10 +233,21 @@ final class DeskClient implements Runnable, Closeable {
     void monitor(int index) { if (index>=0 && index<255) send(packet('M',(byte)index)); }
     void quality(int q) { if (q>=0 && q<3) send(packet('Q',(byte)q)); }
 
+    private static byte[] inputPacket(int kind,int a,int b) {
+        return packet('I',(byte)kind,(byte)(a>>8),(byte)a,(byte)(b>>8),(byte)b);
+    }
+
     void event(int kind,int a,int b) {
         if (!control || closed.get()) return;
         if (kind==MOVE && outbound.size()>30) return;
-        send(packet('I',(byte)kind,(byte)(a>>8),(byte)a,(byte)(b>>8),(byte)b));
+        send(inputPacket(kind,a,b));
+    }
+
+    void scrollAt(int x,int y,int delta) {
+        if (!control || closed.get() || delta==0) return;
+        // Queue both packets together so MOVE throttling cannot redirect a scroll.
+        byte[] move=inputPacket(MOVE,x,y), wheel=inputPacket(WHEEL,32768+delta,0);
+        send(ByteBuffer.allocate(move.length+wheel.length).put(move).put(wheel).array());
     }
 
     void shortcut(int... keys) {
