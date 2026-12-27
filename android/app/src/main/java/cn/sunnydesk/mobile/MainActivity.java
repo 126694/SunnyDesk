@@ -48,16 +48,18 @@ public final class MainActivity extends Activity {
     private DesktopView desktop;
     private PhysicalKeyboard physical;
     private boolean resumed;
+    private static final String[] WHEEL_LABELS={"滚轮 · 自动","滚轮 · 兼容","滚轮 · 翻页","滚轮 · 原生"};
     private final InputManager.InputDeviceListener inputDevices=new InputManager.InputDeviceListener() {
-        public void onInputDeviceAdded(int id) {}
-        public void onInputDeviceChanged(int id) {}
+        public void onInputDeviceAdded(int id) { if (desktop!=null) desktop.refreshMouse(); }
+        public void onInputDeviceChanged(int id) { if (desktop!=null) desktop.refreshMouse(); }
         public void onInputDeviceRemoved(int id) {
+            if (desktop!=null) { desktop.cancelTouch(); desktop.refreshMouse(); }
             // An unplugged keyboard may never deliver key-up events.
             if (physical!=null) physical.release();
         }
     };
     private View toolbar,footer;
-    private TextView exitFull,latency,fullLatency;
+    private TextView exitFull,latency,fullLatency,wheelButton;
     private int normalOrientation;
     private boolean fullscreen;
     private AlertDialog dialog;
@@ -558,7 +560,7 @@ public final class MainActivity extends Activity {
         lastBack=0;
         desktop=null;
         deviceTabs=null;
-        toolbar=footer=exitFull=hint=quality=monitorButton=rateButton=latency=fullLatency=null;
+        toolbar=footer=exitFull=hint=quality=monitorButton=rateButton=latency=fullLatency=wheelButton=null;
         secret.setText("");
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
         root.removeAllViews();
@@ -750,6 +752,12 @@ public final class MainActivity extends Activity {
         pad(row,6,6);
         tools.addView(row);
         tool(row,"全屏",()->setFull(true));
+        if (control) {
+            int mode=prefs.getInt("wheelMode",RemotePointer.AUTO);
+            desktop.wheelSettings(mode,prefs.getBoolean("reverseSwipe",false));
+            wheelButton=action(WHEEL_LABELS[mode],WHITE,0xff263958,13,()->wheelOptions(s));
+            row.addView(wheelButton,WRAP,dp(42));
+        }
         quality=action(LEVELS[s.qualityLevel],0xffc5dbff,0xff233756,13,()->{
             s.qualityLevel=(s.qualityLevel+1)%3;
             level=s.qualityLevel;
@@ -865,6 +873,28 @@ public final class MainActivity extends Activity {
         adjustHint();
         if (overview) showOverview();
         if (fullscreen) updateSystemBars();
+    }
+
+    private void wheelOptions(Session target) {
+        if (active!=target || !target.control) return;
+        releaseInput();
+        String[] choices={"自动 · 接鼠标时识别模拟滑动","兼容 · 上下拖动也按滚轮处理",
+                "翻页 · 向当前窗口发送 PgUp / PgDn","原生 · 保留单指拖动"};
+        CheckBox reverse=new CheckBox(this);
+        reverse.setText("反转模拟滑动方向");
+        reverse.setChecked(prefs.getBoolean("reverseSwipe",false));
+        dialog=new AlertDialog.Builder(this).setTitle("鼠标滚轮")
+                .setSingleChoiceItems(choices,prefs.getInt("wheelMode",RemotePointer.AUTO),null)
+                .setView(reverse)
+                .setNegativeButton("取消",null)
+                .setPositiveButton("应用",(d,which)->{
+                    if (active!=target) return;
+                    int mode=((AlertDialog)d).getListView().getCheckedItemPosition();
+                    if (mode<0 || mode>=WHEEL_LABELS.length) return;
+                    prefs.edit().putInt("wheelMode",mode).putBoolean("reverseSwipe",reverse.isChecked()).apply();
+                    desktop.wheelSettings(mode,reverse.isChecked());
+                    wheelButton.setText(WHEEL_LABELS[mode]);
+                }).show();
     }
 
     private void keyboard(Session target) {

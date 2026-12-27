@@ -12,6 +12,8 @@ final class DesktopView extends View {
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
     private final RectF desktop=new RectF();
     private final RemotePointer pointer=new RemotePointer();
+    private int wheelMode;
+    private boolean mouseAttached,reverseSwipe;
     private final float dp,slop;
     private Bitmap frame;
     private int cursorX,cursorY;
@@ -31,6 +33,25 @@ final class DesktopView extends View {
         setBackgroundColor(0xff0d1526);
         setContentDescription("电脑桌面");
         setKeepScreenOn(true);
+        refreshMouse();
+    }
+
+    void refreshMouse() {
+        mouseAttached=false;
+        for (int id:InputDevice.getDeviceIds()) {
+            InputDevice device=InputDevice.getDevice(id);
+            if (device!=null && !device.isVirtual() && (device.supportsSource(InputDevice.SOURCE_MOUSE)
+                    || device.supportsSource(InputDevice.SOURCE_TOUCHPAD))) {
+                mouseAttached=true;
+                break;
+            }
+        }
+    }
+
+    void wheelSettings(int mode,boolean reverse) {
+        cancelTouch();
+        wheelMode=mode;
+        reverseSwipe=reverse;
     }
 
     void show(Bitmap image,int x,int y) {
@@ -93,20 +114,24 @@ final class DesktopView extends View {
         link.event(MOVE,remoteX(x),remoteY(y));
     }
 
+    private void scroll(float x,float y,int delta) {
+        if (delta==0 || !control || frame==null || !hasWindowFocus()) return;
+        link.scrollAt(remoteX(x),remoteY(y),delta,wheelMode==RemotePointer.PAGE);
+    }
+
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
-        if (e.getActionMasked()!=MotionEvent.ACTION_SCROLL ||
-                !e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(e);
+        if (e.getActionMasked()!=MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e);
         float x=e.getX(),y=e.getY();
         if (!control || frame==null || !hasWindowFocus() || !desktop.contains(x,y)) {
             pointer.resetWheel();
             return super.onGenericMotionEvent(e);
         }
         float ticks=e.getAxisValue(MotionEvent.AXIS_VSCROLL);
-        if (ticks==0 && e.getAxisValue(MotionEvent.AXIS_HSCROLL)==0)
+        if (ticks==0 && e.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
+                e.getAxisValue(MotionEvent.AXIS_HSCROLL)==0)
             ticks=e.getAxisValue(MotionEvent.AXIS_SCROLL);
         if (ticks==0) return super.onGenericMotionEvent(e);
-        int delta=pointer.wheel(ticks,e.getEventTime());
-        if (delta!=0) link.scrollAt(remoteX(x),remoteY(y),delta);
+        scroll(x,y,pointer.wheel(ticks,e.getEventTime()));
         return true;
     }
 
@@ -120,8 +145,18 @@ final class DesktopView extends View {
         }
     }
 
+    private boolean scrollSwipe(float x,float y,boolean buttonDown) {
+        int delta=pointer.swipe(x-startX,y-startY,slop,Math.max(2*slop,40*dp),buttonDown);
+        if (!pointer.scrolling()) return false;
+        removeCallbacks(longPress);
+        // A wheel-down gesture moves the content upwards. Keep the Windows
+        // pointer at the initial target throughout the swipe.
+        scroll(startX,startY,reverseSwipe?-delta:delta);
+        return true;
+    }
+
     void cancelTouch() {
-        pointer.resetWheel();
+        pointer.cancel();
         removeCallbacks(longPress);
         if (dragging) link.event(UP,1,0);
         pressing=dragging=multi=threeFingers=false;
@@ -156,12 +191,18 @@ final class DesktopView extends View {
     public boolean onTouchEvent(MotionEvent e) {
         if (frame==null) return true;
         float x=e.getX(),y=e.getY();
+        boolean buttonDown=(e.getButtonState()&MotionEvent.BUTTON_PRIMARY)!=0;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 cancelTouch();
                 if (control && desktop.contains(x,y)) {
                     startX=x;
                     startY=y;
+                    int tool=e.getToolType(0);
+                    boolean mouse=mouseAttached || tool==MotionEvent.TOOL_TYPE_MOUSE ||
+                            e.isFromSource(InputDevice.SOURCE_MOUSE) || e.getDeviceId()<=0;
+                    pointer.begin(wheelMode,mouse,buttonDown,
+                            tool==MotionEvent.TOOL_TYPE_STYLUS || tool==MotionEvent.TOOL_TYPE_ERASER);
                     pressing=true;
                     postDelayed(longPress,ViewConfiguration.getLongPressTimeout());
                 }
@@ -188,6 +229,7 @@ final class DesktopView extends View {
                     }
                 } else if (multi && e.getPointerCount()==2) pinch(e,false);
                 else if (pressing && !multi) {
+                    if (!dragging && scrollSwipe(x,y,buttonDown)) break;
                     if (!dragging && Math.hypot(x-startX,y-startY)>slop) {
                         removeCallbacks(longPress);
                         move(startX,startY);
@@ -198,7 +240,7 @@ final class DesktopView extends View {
                 }
                 break;
             case MotionEvent.ACTION_UP:
-                if (pressing && !multi && !dragging) {
+                if (pressing && !multi && !dragging && !pointer.scrolling() && !scrollSwipe(x,y,buttonDown)) {
                     move(x,y);
                     link.event(DOWN,1,0);
                     link.event(UP,1,0);
